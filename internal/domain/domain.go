@@ -1,0 +1,78 @@
+package domain
+
+import (
+	"encoding/json"
+	"time"
+)
+
+const (
+	OrderPending = "pending"
+	OrderPaid    = "paid"
+	OrderClosed  = "closed"
+	OrderFailed  = "failed"
+
+	RefundProcessing = "processing"
+	RefundSuccess    = "success"
+	RefundFailed     = "failed"
+
+	ProviderMock = "mock"
+	CurrencyCNY  = "CNY"
+
+	AppStatusActive   = "active"
+	AppStatusDisabled = "disabled"
+)
+
+// App 是一个接入 payment_center 的业务项目（租户）。
+type App struct {
+	ID        string    `json:"app_id"`
+	Name      string    `json:"name"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// APIKey 是 app 的服务端凭据元数据（只保存 secret 哈希，不保存/不回显明文）。
+type APIKey struct {
+	KeyID      string     `json:"key_id"`
+	AppID      string     `json:"app_id"`
+	SecretHash string     `json:"-"`
+	CreatedAt  time.Time  `json:"created_at"`
+	RevokedAt  *time.Time `json:"revoked_at,omitempty"`
+}
+
+// Order 是一张支付订单。ID 是支付中心订单号；out_trade_no 是业务项目订单号（app 内唯一）。
+type Order struct {
+	ID              string          `json:"id"`
+	AppID           string          `json:"app_id"`
+	OutTradeNo      string          `json:"out_trade_no"`
+	AccountRef      string          `json:"account_ref,omitempty"`
+	Provider        string          `json:"provider"`
+	AmountFen       int64           `json:"amount_fen"`
+	Currency        string          `json:"currency"`
+	Description     string          `json:"description,omitempty"`
+	Status          string          `json:"status"`
+	ProviderTradeNo string          `json:"provider_trade_no,omitempty"`
+	PayURL          string          `json:"pay_url,omitempty"`
+	ExpiresAt       time.Time       `json:"expires_at"`
+	PaidAt          *time.Time      `json:"paid_at,omitempty"`
+	ClosedAt        *time.Time      `json:"closed_at,omitempty"`
+	RefundedFen     int64           `json:"refunded_fen"`
+	Metadata        json.RawMessage `json:"metadata,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
+	UpdatedAt       time.Time       `json:"updated_at"`
+}
+
+// Refund 是一笔退款（全额或部分）。同一订单同一时刻只允许一笔 processing 退款。
+type Refund struct {
+	ID               string     `json:"id"`
+	AppID            string     `json:"app_id"`
+	OrderID          string     `json:"order_id"`
+	AppRefundNo      string     `json:"app_refund_no"`
+	AmountFen        int64      `json:"amount_fen"`
+	Status           string     `json:"status"`
+	ProviderRefundNo string     `json:"provider_refund_no,omitempty"`
+	Reason           string     `json:"reason,omitempty"`
+	FailureReason    string     `json:"failure_reason,omitempty"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+	FinishedAt       *time.Time `json:"finished_at,omitempty"`
+}

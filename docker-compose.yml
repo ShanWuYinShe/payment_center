@@ -1,0 +1,35 @@
+services:
+  postgres:
+    image: postgres:18.4-alpine
+    environment:
+      POSTGRES_USER: payment_center
+      POSTGRES_PASSWORD: payment_center
+      POSTGRES_DB: payment_center
+      PGDATA: /var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    volumes:
+      - payment_center_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U payment_center -d payment_center"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+  paymentd:
+    build: .
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      PAYMENT_CENTER_ADDR: ":8080"
+      DATABASE_URL: postgres://payment_center:payment_center@postgres:5432/payment_center?sslmode=disable
+      PUBLIC_BASE_URL: ${PUBLIC_BASE_URL:-http://127.0.0.1:8080}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      MOCK_PAY_ENABLED: ${MOCK_PAY_ENABLED:-false}
+      ORDER_MIN_AMOUNT_FEN: "1"
+      ORDER_MAX_AMOUNT_FEN: "100000000"
+      ORDER_TTL_SECONDS: "900"
+    ports:
+      - "8080:8080"
+volumes:
+  payment_center_pgdata:
