@@ -47,6 +47,9 @@ func (s *Store) queryOrderForUpdate(ctx context.Context, tx pgx.Tx, where string
 		o.Status = domain.OrderClosed
 		o.ClosedAt = &now
 		o.UpdatedAt = now
+		if err := s.enqueueOrderEventTx(ctx, tx, domain.EventOrderClosed, o, now); err != nil {
+			return nil, err
+		}
 	}
 	return o, nil
 }
@@ -195,6 +198,9 @@ func (s *Store) CloseOrder(ctx context.Context, appID, orderID string) (*domain.
 	o.Status = domain.OrderClosed
 	o.ClosedAt = &now
 	o.UpdatedAt = now
+	if err := s.enqueueOrderEventTx(ctx, tx, domain.EventOrderClosed, o, now); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
@@ -241,6 +247,9 @@ func (s *Store) MarkOrderPaid(ctx context.Context, orderID, providerTradeNo stri
 	o.ProviderTradeNo = providerTradeNo
 	o.PaidAt = &now
 	o.UpdatedAt = now
+	if err := s.enqueueOrderEventTx(ctx, tx, domain.EventPaymentSucceeded, o, now); err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}

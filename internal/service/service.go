@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 	"time"
@@ -38,17 +39,32 @@ type Options struct {
 	MaxAmountFen   int64
 	DefaultTTL     time.Duration
 	MockPayEnabled bool
+	// WebhookCipher 用于加密保存每个 app 的 Webhook 签名密钥；为 nil 时配置 Webhook 返回 ErrWebhookUnavailable。
+	WebhookCipher *WebhookCipher
+	// WebhookMaxAttempts 是单事件最大投递尝试次数，达到后事件置 dead；<=0 时默认 7。
+	WebhookMaxAttempts int
+	// WebhookLease 是 worker 领取事件后的租约时长，崩溃后租约到期可被重新领取；<=0 时默认 30s。
+	WebhookLease time.Duration
+	// WebhookDeliveryTimeout 是单次 Webhook HTTP 请求超时；<=0 时默认 10s。
+	WebhookDeliveryTimeout time.Duration
+	// WebhookBackoff 根据新的尝试序号（从 1 开始）返回重试延迟；为 nil 时使用默认退避表。
+	WebhookBackoff func(attempt int) time.Duration
 }
 
 // Service 编排支付订单/退款状态机与渠道调用。
 type Service struct {
-	store          *store.Store
-	providers      map[string]provider.Provider
-	minAmountFen   int64
-	maxAmountFen   int64
-	defaultTTL     time.Duration
-	mockPayEnabled bool
-	now            func() time.Time
+	store              *store.Store
+	providers          map[string]provider.Provider
+	minAmountFen       int64
+	maxAmountFen       int64
+	defaultTTL         time.Duration
+	mockPayEnabled     bool
+	now                func() time.Time
+	webhookCipher      *WebhookCipher
+	webhookMaxAttempts int
+	webhookLease       time.Duration
+	webhookBackoff     func(attempt int) time.Duration
+	webhookClient      *http.Client
 }
 
 // New 创建 Service；providers 按 Name 注册。
@@ -62,10 +78,30 @@ func New(st *store.Store, providers []provider.Provider, opts Options) *Service 
 	if opts.DefaultTTL <= 0 {
 		opts.DefaultTTL = 15 * time.Minute
 	}
+	if opts.WebhookMaxAttempts <= 0 {
+		opts.WebhookMaxAttempts = 7
+	}
+	if opts.WebhookLease <= 0 {
+		opts.WebhookLease = 30 * time.Second
+	}
+	if opts.WebhookDeliveryTimeout <= 0 {
+		opts.WebhookDeliveryTimeout = 10 * time.Second
+	}
+	if opts.WebhookBackoff == nil {
+		opts.WebhookBackoff = defaultWebhookBackoff
+	}
+	client := &http.Client{
+		Timeout: opts.WebhookDeliveryTimeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
 	s := &Service{
 		store: st, providers: make(map[string]provider.Provider),
 		minAmountFen: opts.MinAmountFen, maxAmountFen: opts.MaxAmountFen,
 		defaultTTL: opts.DefaultTTL, mockPayEnabled: opts.MockPayEnabled, now: time.Now,
+		webhookCipher: opts.WebhookCipher, webhookMaxAttempts: opts.WebhookMaxAttempts,
+		webhookLease: opts.WebhookLease, webhookBackoff: opts.WebhookBackoff, webhookClient: client,
 	}
 	for _, p := range providers {
 		if p != nil {

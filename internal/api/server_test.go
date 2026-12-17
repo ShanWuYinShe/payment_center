@@ -30,6 +30,7 @@ type apiEnv struct {
 	st     *store.Store
 	cfg    *config.Config
 	client *http.Client
+	svc    *service.Service
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -69,13 +70,20 @@ func newAPIEnv(t *testing.T) *apiEnv {
 		AdminToken: "test-admin-token", MockPayEnabled: true, PublicBaseURL: "http://example.test",
 		OrderMinAmountFen: 1, OrderMaxAmountFen: 100000000, OrderTTL: 15 * time.Minute,
 	}
+	cipher, err := service.NewWebhookCipher(strings.Repeat("0123456789abcdef", 4))
+	if err != nil {
+		t.Fatalf("NewWebhookCipher: %v", err)
+	}
 	svc := service.New(st, []provider.Provider{&provider.Mock{Enabled: true, PublicBaseURL: cfg.PublicBaseURL}}, service.Options{
 		MinAmountFen: cfg.OrderMinAmountFen, MaxAmountFen: cfg.OrderMaxAmountFen,
 		DefaultTTL: cfg.OrderTTL, MockPayEnabled: cfg.MockPayEnabled,
+		WebhookCipher: cipher, WebhookMaxAttempts: 3, WebhookLease: 20 * time.Millisecond,
+		WebhookDeliveryTimeout: 2 * time.Second,
+		WebhookBackoff:         func(int) time.Duration { return 5 * time.Millisecond },
 	})
 	ts := httptest.NewServer(api.New(cfg, svc))
 	t.Cleanup(ts.Close)
-	return &apiEnv{base: ts.URL, st: st, cfg: cfg, client: &http.Client{Timeout: 60 * time.Second}}
+	return &apiEnv{base: ts.URL, st: st, cfg: cfg, client: &http.Client{Timeout: 60 * time.Second}, svc: svc}
 }
 
 func (e *apiEnv) do(t *testing.T, method, path string, headers map[string]string, body any) (int, []byte) {

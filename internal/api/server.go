@@ -28,6 +28,8 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/admin/apps", s.adminOnly(s.handleCreateApp))
 	mux.HandleFunc("POST /v1/admin/apps/{appID}/keys", s.adminOnly(s.handleIssueAPIKey))
+	mux.HandleFunc("PUT /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleConfigureWebhook))
+	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleDeleteWebhook))
 	mux.HandleFunc("POST /v1/payment-orders", s.appAuth(s.handleCreateOrder))
 	mux.HandleFunc("GET /v1/payment-orders", s.appAuth(s.handleGetOrderByOutTradeNo))
 	mux.HandleFunc("GET /v1/payment-orders/{id}", s.appAuth(s.handleGetOrder))
@@ -111,6 +113,32 @@ func (s *Server) handleIssueAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, issued)
+}
+
+type configureWebhookRequest struct {
+	URL string `json:"url"`
+}
+
+func (s *Server) handleConfigureWebhook(w http.ResponseWriter, r *http.Request) {
+	var req configureWebhookRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return
+	}
+	issued, err := s.svc.ConfigureWebhook(r.Context(), r.PathValue("appID"), req.URL)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, issued)
+}
+
+func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.RemoveWebhook(r.Context(), r.PathValue("appID")); err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 type createOrderRequest struct {
@@ -284,6 +312,10 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		sp = spec{http.StatusConflict, "app_exists", "app already exists"}
 	case errors.Is(err, domain.ErrKeyExists):
 		sp = spec{http.StatusConflict, "key_exists", "api key already exists"}
+	case errors.Is(err, domain.ErrWebhookUnavailable):
+		sp = spec{http.StatusServiceUnavailable, "webhook_unavailable", "webhook service is unavailable"}
+	case errors.Is(err, domain.ErrWebhookNotFound):
+		sp = spec{http.StatusNotFound, "webhook_not_found", "webhook endpoint not found"}
 	case errors.Is(err, domain.ErrOrderNotFound):
 		sp = spec{http.StatusNotFound, "order_not_found", "order not found"}
 	case errors.Is(err, domain.ErrOrderNotPending):

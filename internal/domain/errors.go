@@ -25,4 +25,6 @@ var (
 	ErrRefundExceedsAmount = errors.New("refund exceeds amount")
 	ErrRefundNotProcessing = errors.New("refund not processing")
 	ErrIdempotencyConflict = errors.New("idempotency conflict")
+	ErrWebhookUnavailable  = errors.New("webhook unavailable")
+	ErrWebhookNotFound     = errors.New("webhook endpoint not found")
 )

@@ -129,10 +129,8 @@ func (s *Store) CompleteRefund(ctx context.Context, appID, refundID, providerRef
 	if err != nil {
 		return nil, false, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT id FROM payment_orders WHERE app_id=$1 AND id=$2 FOR UPDATE`, appID, orderID).Scan(&orderID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, false, domain.ErrOrderNotFound
-		}
+	order, err := s.queryOrderForUpdate(ctx, tx, "app_id=$1 AND id=$2", appID, orderID)
+	if err != nil {
 		return nil, false, err
 	}
 	r, err := scanRefund(tx.QueryRow(ctx, "SELECT "+refundSelectCols+" FROM refunds WHERE app_id=$1 AND id=$2 FOR UPDATE", appID, refundID))
@@ -161,6 +159,9 @@ func (s *Store) CompleteRefund(ctx context.Context, appID, refundID, providerRef
 	r.ProviderRefundNo = providerRefundNo
 	r.FinishedAt = &now
 	r.UpdatedAt = now
+	if err := s.enqueueRefundEventTx(ctx, tx, domain.EventRefundSucceeded, order, r, now); err != nil {
+		return nil, false, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, false, err
 	}
@@ -184,10 +185,8 @@ func (s *Store) FailRefund(ctx context.Context, appID, refundID, failureReason s
 	if err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `SELECT id FROM payment_orders WHERE app_id=$1 AND id=$2 FOR UPDATE`, appID, orderID).Scan(&orderID); err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, domain.ErrOrderNotFound
-		}
+	order, err := s.queryOrderForUpdate(ctx, tx, "app_id=$1 AND id=$2", appID, orderID)
+	if err != nil {
 		return nil, err
 	}
 	r, err := scanRefund(tx.QueryRow(ctx, "SELECT "+refundSelectCols+" FROM refunds WHERE app_id=$1 AND id=$2 FOR UPDATE", appID, refundID))
@@ -212,6 +211,9 @@ func (s *Store) FailRefund(ctx context.Context, appID, refundID, failureReason s
 	r.FailureReason = failureReason
 	r.FinishedAt = &now
 	r.UpdatedAt = now
+	if err := s.enqueueRefundEventTx(ctx, tx, domain.EventRefundFailed, order, r, now); err != nil {
+		return nil, err
+	}
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}
