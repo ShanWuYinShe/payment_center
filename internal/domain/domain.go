@@ -76,3 +76,43 @@ type Refund struct {
 	UpdatedAt        time.Time  `json:"updated_at"`
 	FinishedAt       *time.Time `json:"finished_at,omitempty"`
 }
+
+const (
+	EventPaymentSucceeded = "payment.succeeded"
+	EventOrderClosed      = "order.closed"
+	EventRefundSucceeded  = "refund.succeeded"
+	EventRefundFailed     = "refund.failed"
+
+	OutboxStatusPending   = "pending"
+	OutboxStatusDelivered = "delivered"
+	OutboxStatusDead      = "dead"
+)
+
+// WebhookEndpoint 是 app 的 Webhook 订阅配置；secret 密文只在服务端解密用于签名，绝不回显。
+type WebhookEndpoint struct {
+	AppID            string
+	URL              string
+	SecretCiphertext string
+	Enabled          bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
+}
+
+// OutboxEvent 是 Webhook worker 领取后投递所需的事件字段。
+type OutboxEvent struct {
+	ID        int64
+	EventID   string
+	AppID     string
+	EventType string
+	Payload   []byte
+	Attempts  int
+}
+
+// OutboxEventEnvelope 是写入 outbox payload 的完整 Webhook 事件信封。
+type OutboxEventEnvelope struct {
+	EventID    string         `json:"event_id"`
+	Type       string         `json:"type"`
+	OccurredAt time.Time      `json:"occurred_at"`
+	AppID      string         `json:"app_id"`
+	Data       map[string]any `json:"data"`
+}

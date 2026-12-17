@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/ShanWuYinShe/payment_center/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ShanWuYinShe/payment_center/actions/workflows/ci.yml)
 
-跨项目多租户支付中心（Go + PostgreSQL）。面向多个业务项目复用支付能力：统一支付订单、退款、渠道适配、回调与事件、对账。
+跨项目多租户支付中心（Go + PostgreSQL）。面向多个业务项目复用支付能力：统一支付订单、退款、渠道适配、异步事件（outbox + 签名 Webhook）、对账。
 
-> **当前状态：MVP / Mock 渠道联调阶段。尚未接入微信支付、支付宝等真实渠道，不具备真实收款能力；`mock` 渠道仅用于本地与 CI 联调。**
+> **当前状态：MVP / Mock 渠道联调阶段。尚未接入微信支付、支付宝等真实渠道，不具备真实收款能力；`mock` 渠道与公开 Mock 支付端点仅用于本地与 CI 联调。**
 
 ## 目标与边界
 
@@ -13,35 +13,40 @@
 - 多租户应用注册（`app_id`）与服务端 API Key 鉴权；
 - 支付订单创建、幂等、过期关闭、支付确认状态机；
 - 退款申请、幂等、防超退/重复结算状态机；
-- 后续：真实渠道适配器（微信/支付宝）、渠道回调验签、多商户配置、签名 Webhook/outbox、渠道对账、管理后台。
+- 每 app Webhook 配置；与状态迁移同事务写入 outbox 的签名事件投递（重试/死信）；
+- 后续：真实渠道适配器（微信/支付宝）、渠道回调验签、多商户配置、异步退款回调、渠道对账、管理后台与运维能力。
 
-支付中心不负责：业务项目的用户登录、余额钱包、会员/权益、积分/优惠券、LLM 计费等业务账。业务项目通过支付中心 API 创建订单，并在收到支付成功/退款事件后幂等更新自己的业务账。
+支付中心不负责：业务项目的用户登录、余额钱包、会员/权益、积分/优惠券、LLM 计费等业务账。业务项目通过支付中心 API 创建订单，并在收到签名 Webhook（按 `event_id` 幂等）或主动查询后更新自己的业务账。
 
 设计与边界背景可参考 persona_ar 仓库的 [支付中心设计评估](https://github.com/ShanWuYinShe/persona_ar/blob/main/docs/architecture/payment-center.md)。
 
-## 当前已实现（MVP）
+## 当前状态
 
 | 能力 | 状态 |
 | --- | --- |
-| PostgreSQL 版本化迁移（`internal/store/migrations`） | 已实现 |
+| PostgreSQL 版本化迁移（`0001_init.sql`、`0002_webhooks.sql`） | 已实现 |
 | 多租户 `app` 创建、API Key 签发（仅存 secret 哈希） | 已实现 |
 | 支付订单：创建（按 `out_trade_no` 幂等）、按订单号/业务单号查询、关闭、过期惰性关闭、Mock 支付确认（幂等） | 已实现 |
-| 退款：按 `app_refund_no` 幂等、部分/全额退款、超退拦截、处理中拦截、即时成功结算 | 已实现（Mock 同步） |
-| 事务/行锁：同一订单并发支付确认、并发退款申请、并发结算 | 已实现并有集成测试 |
-| Mock 渠道 | 已实现（仅本地/测试） |
-| 真实微信/支付宝下单、回调验签、商户配置 | 未实现（路线图） |
-| Outbox + 签名 Webhook 投递/重试、渠道对账、管理后台、限流指标 | 未实现（路线图） |
+| 退款：按 `app_refund_no` 幂等、部分/全额退款、超退拦截、处理中拦截、Mock 即时成功结算 | 已实现 |
+| 同一订单并发支付确认、并发退款申请、并发结算保护（行锁 + 约束） | 已实现并有集成测试 |
+| Mock 渠道 | 已实现（仅本地/测试，默认关闭） |
+| Webhook 管理：`PUT/DELETE /v1/admin/apps/{appID}/webhook`；每 app 单端点、secret 轮换 | 已实现 |
+| Webhook 签名密钥 AES-256-GCM 加密存储；明文仅在配置响应出现一次 | 已实现 |
+| 事务 outbox 事件：`payment.succeeded`、`order.closed`、`refund.succeeded`、`refund.failed` | 已实现（当前仅 Mock 同步状态迁移可触发） |
+| Webhook worker：HMAC-SHA256 签名、至少一次投递、失败退避重试、达到上限置 `dead` | 已实现 |
+| 真实微信/支付宝下单、回调验签、多商户配置、异步退款回调、渠道对账 | 未实现（路线图） |
+| Webhook 死信重放/事件查询管理 API、管理后台、API Key 吊销、限流/指标/Tracing、SDK | 未实现（路线图） |
 
 ## 目录结构
 
 ```
-cmd/paymentd/           HTTP 服务入口
-internal/config/        环境变量配置
-internal/domain/        领域模型、状态常量与错误
+cmd/paymentd/           HTTP 服务入口、后台 Webhook worker 启停
+internal/config/        环境变量配置与校验
+internal/domain/        领域模型、状态/事件常量与错误
 internal/provider/      渠道接口与 Mock 渠道
-internal/store/         PostgreSQL 持久层、迁移 SQL、并发测试
-internal/service/       业务编排、幂等/校验、渠道调用、API Key 鉴权
-internal/api/           HTTP 路由、鉴权中间件、错误映射与端到端测试
+internal/store/         PostgreSQL 持久层、迁移 SQL（含 outbox/app_webhooks）、并发测试
+internal/service/       业务编排、幂等/校验、API Key 鉴权、Webhook 加密配置、签名投递 worker
+internal/api/           HTTP 路由、鉴权中间件、错误映射、端到端/Webhook 集成测试
 ```
 
 ## 快速开始
@@ -52,18 +57,18 @@ internal/api/           HTTP 路由、鉴权中间件、错误映射与端到端
 # 1. 启动本地 Postgres（或使用已有实例）
 docker compose up -d postgres
 
-# 2. 准备环境变量（示例文件含本地占位值，禁止提交真实密钥）
+# 2. 准备环境变量（包含本地占位密钥；禁止提交真实密钥）
 cp .env.example .env
 set -a; source .env; set +a
 
-# 3. 启动（迁移自动执行）
+# 3. 启动（自动执行迁移并启动 Webhook worker）
 go run ./cmd/paymentd
 
 # 4. 健康检查
 curl -sS http://127.0.0.1:8080/healthz
 ```
 
-也可以直接 `docker compose up --build`（默认 `MOCK_PAY_ENABLED=false`、`ADMIN_TOKEN` 为空，需通过环境或 `.env` 设置）。
+也可以直接 `docker compose up --build`（需通过环境或 `.env` 提供 `WEBHOOK_ENCRYPTION_KEY`、`ADMIN_TOKEN`；默认 `MOCK_PAY_ENABLED=false`）。
 
 环境变量：
 
@@ -72,10 +77,14 @@ curl -sS http://127.0.0.1:8080/healthz
 | `DATABASE_URL` | 必填 | PostgreSQL DSN，启动时自动迁移 |
 | `PAYMENT_CENTER_ADDR` | `:8080` | HTTP 监听地址 |
 | `PUBLIC_BASE_URL` | 由监听地址推导 | 生成 Mock `pay_url` 使用的对外基址 |
-| `ADMIN_TOKEN` | 空（禁用 Admin API） | 创建 app/签发 API Key 的管理凭据；生产必须设置高强度随机值 |
+| `ADMIN_TOKEN` | 空（禁用 Admin API） | 创建 app/签发 Key/配置 Webhook 的管理凭据；生产必须设置高强度随机值 |
 | `MOCK_PAY_ENABLED` | `false` | 是否启用 mock 渠道与公开 mock 支付端点；生产必须为 `false` |
 | `ORDER_MIN_AMOUNT_FEN` / `ORDER_MAX_AMOUNT_FEN` | `1` / `100000000` | 单笔订单金额上下限（分） |
 | `ORDER_TTL_SECONDS` | `900` | 默认订单有效期（60–86400） |
+| `WEBHOOK_ENCRYPTION_KEY` | 必填 | 64 位十六进制（32 字节）主密钥，用于 AES-256-GCM 加密各 app 的 Webhook 签名密钥；丢失后无法解密已有 secret，生产需通过密钥管理注入 |
+| `WEBHOOK_MAX_ATTEMPTS` | `7` | 单事件最大投递尝试次数（1–20），达到后置 `dead` |
+| `WEBHOOK_POLL_INTERVAL_SECONDS` | `5` | worker 轮询到期 outbox 的间隔（1–300 秒） |
+| `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10` | 单次 Webhook HTTP 投递超时（1–60 秒） |
 
 ## API 速览
 
@@ -96,7 +105,18 @@ curl -sS -X POST http://127.0.0.1:8080/v1/admin/apps \
 # 为 app 签发 API Key（明文 api_key 只在本次响应出现一次）
 curl -sS -X POST http://127.0.0.1:8080/v1/admin/apps/persona_ar/keys \
   -H "X-Admin-Token: $ADMIN_TOKEN"
+
+# 设置/替换 Webhook URL 并轮换签名 secret（secret 明文只在本次响应出现一次，以 whsec_ 开头）
+curl -sS -X PUT http://127.0.0.1:8080/v1/admin/apps/persona_ar/webhook \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"url":"https://your-app.example/webhooks/payment"}'
+
+# 删除 Webhook 配置（幂等 204；之后该 app 不再入队新事件）
+curl -sS -X DELETE http://127.0.0.1:8080/v1/admin/apps/persona_ar/webhook \
+  -H "X-Admin-Token: $ADMIN_TOKEN"
 ```
+
+`PUT .../webhook` 返回 `{"app_id","url","secret","created_at","updated_at"}`。每个 app 当前只有一个 Webhook 端点；重复 `PUT` 会替换 URL 并生成新 secret（旧 secret 立即失效）。配置第二个 app 的 Webhook 不影响其他 app。
 
 ### 业务 API（`Authorization: Bearer pc_<key_id>.<secret>`）
 
@@ -118,7 +138,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/payment-orders \
 
 # 2) 模拟支付成功（无 app 凭据的联调端点；仅 MOCK_PAY_ENABLED=true 时可用）
 curl -sS -X POST "http://127.0.0.1:8080/v1/mock/pay/$ORDER_ID"
-# 再次调用幂等返回 paid，不改变 paid_at / provider_trade_no
+# 再次调用幂等返回 paid，不改变 paid_at / provider_trade_no；状态迁移会写入 outbox 事件（若已配置 Webhook）
 
 # 3) 查询订单
 curl -sS "http://127.0.0.1:8080/v1/payment-orders/$ORDER_ID" -H "Authorization: Bearer $PAY_API_KEY"
@@ -135,37 +155,126 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refunds \
 
 - **下单**：同一 `(app_id, out_trade_no)` 且 `account_ref`、`provider`、`amount_fen`、`currency`、`description` 一致时返回原订单；任一不一致返回 409 `idempotency_conflict`；`metadata`/`expires_in_seconds` 不参与冲突判定。
 - **退款**：同一 `(app_id, app_refund_no)` 且 `order_id`、`amount_fen` 一致时返回原退款单；不一致返回 409 `idempotency_conflict`；`reason` 不参与冲突判定。同一订单同一时刻只允许一笔 `processing` 退款。
-- **支付确认**：重复 mock 支付返回 200 与原支付数据；已关闭或已过期订单返回 409 `order_not_pending` / `order_expired`。
+- **支付确认**：重复 mock 支付返回 200 与原支付数据，不重复发事件；已关闭或已过期订单返回 409 `order_not_pending` / `order_expired`。
 - 渠道下单失败时订单置 `failed` 并返回错误；业务重试应使用新的 `out_trade_no`。
 
 ### 常见错误码
 
 | HTTP | code | 含义 |
 | --- | --- | --- |
-| 400 | `invalid_request` / `invalid_amount` / `invalid_currency` / `invalid_provider` | 请求参数或渠道名不合法 |
+| 400 | `invalid_request` / `invalid_amount` / `invalid_currency` / `invalid_provider` | 请求参数/URL/渠道名不合法 |
 | 401 | `unauthorized` | 缺少/错误 API Key 或 Admin Token |
 | 403 | `admin_disabled` | 未配置 `ADMIN_TOKEN` |
-| 404 | `order_not_found` / `refund_not_found` / `app_not_found` | 资源不存在，或订单/退款不属于当前 app |
+| 404 | `order_not_found` / `refund_not_found` / `app_not_found` / `webhook_not_found` | 资源不存在，或订单/退款不属于当前 app |
 | 409 | `app_exists` / `key_exists` / `idempotency_conflict` / `order_not_pending` / `order_expired` / `order_not_paid` / `refund_in_progress` / `refund_exceeds_amount` / `refund_not_processing` | 状态冲突或幂等参数冲突 |
 | 502 | `provider_error` | 渠道调用失败（当前 Mock 不会触发） |
-| 503 | `provider_unavailable` | 渠道未启用（例如 `MOCK_PAY_ENABLED=false`） |
+| 503 | `provider_unavailable` / `webhook_unavailable` | 渠道未启用（如 `MOCK_PAY_ENABLED=false`）或 Webhook 加密器未配置 |
 
-## 数据模型（`0001_init.sql`）
+## Webhook 事件与签名
+
+### 事件信封
+
+Outbox 中保存并由 worker 原样 POST 的请求体是 JSON 信封（`Content-Type: application/json`）：
+
+```json
+{
+  "event_id": "evt_0123456789abcdef01234567",
+  "type": "payment.succeeded",
+  "occurred_at": "2026-12-18T01:30:00.123456+08:00",
+  "app_id": "persona_ar",
+  "data": {
+    "order_id": "pay_...",
+    "out_trade_no": "recharge_20261218_001",
+    "account_ref": "acct_demo",
+    "provider": "mock",
+    "amount_fen": 500,
+    "currency": "CNY",
+    "description": "充值",
+    "status": "paid",
+    "provider_trade_no": "MOCK-pay_...",
+    "paid_at": "2026-12-18T01:30:00+08:00",
+    "closed_at": null,
+    "refunded_fen": 0,
+    "metadata": {"plan": "vip30"}
+  }
+}
+```
+
+当前事件类型：
+
+| `type` | 触发迁移 | `data` 关键字段 |
+| --- | --- | --- |
+| `payment.succeeded` | 订单 `pending → paid`（重复 mock 支付不触发） | 订单快照：`order_id`、`out_trade_no`、`account_ref`、`provider`、`amount_fen`、`currency`、`description`、`status`、`provider_trade_no`、`paid_at`、`closed_at`、`refunded_fen`、`metadata` |
+| `order.closed` | 待支付订单手动关闭或过期惰性关闭 | 订单快照：同上，`status=closed`、`closed_at` 非空 |
+| `refund.succeeded` | 退款 `processing → success` | `refund_id`、`order_id`、`out_trade_no`、`account_ref`、`provider`、`app_refund_no`、`amount_fen`、`status=success`、`provider_refund_no`、`reason`、`failure_reason=""`、`created_at`、`finished_at` |
+| `refund.failed` | 退款 `processing → failed` | 同上，`status=failed`、`provider_refund_no=""`、`failure_reason` 非空、`finished_at` 非空；订单 `refunded_fen` 不变 |
+
+事件入队规则：
+
+- 事件写入 outbox 与状态迁移在同一数据库事务，迁移回滚则事件不落库。
+- 仅当 app 已配置且启用 Webhook 端点时入队；未配置或已删除端点的状态迁移不产生新事件（不会追溯补发历史事件）。
+- 同一业务状态只迁移一次，因此对应事件只入队一次（如重复关闭已关单、重复退款幂等重放、重复 mock 支付都不再产生事件）。
+
+### 请求头与签名
+
+每次投递尝试 HTTP POST 到配置的 Webhook URL，带以下请求头：
+
+| Header | 值 |
+| --- | --- |
+| `Content-Type` | `application/json` |
+| `User-Agent` | `payment_center-webhook/1` |
+| `X-Pay-Event-Id` | 事件信封中的 `event_id`（全局唯一，形如 `evt_<24 hex>`） |
+| `X-Pay-Timestamp` | 本次发送尝试的 Unix 秒级时间戳（十进制字符串） |
+| `X-Pay-Signature` | `hex(HMAC-SHA256(secret, X-Pay-Timestamp + "." + raw_body_bytes))` |
+
+其中 `secret` 是配置 Webhook 时返回的完整 `whsec_...` 字符串（UTF-8 作为 HMAC key），`raw_body_bytes` 是请求体的原始字节（验签前不要把 JSON 解析后再序列化）。
+
+接收方验签参考（Go 伪代码）：
+
+```go
+body, _ := io.ReadAll(r.Body)
+ts := r.Header.Get("X-Pay-Timestamp")
+// 1) 校验 ts 与当前时间偏差（建议 ±5 分钟）
+// 2) 用本地保存的 webhook secret 重算 HMAC-SHA256(secret, ts + "." + body)
+mac := hmac.New(sha256.New, []byte(webhookSecret))
+mac.Write([]byte(ts))
+mac.Write([]byte("."))
+mac.Write(body)
+want := hex.EncodeToString(mac.Sum(nil))
+if !hmac.Equal([]byte(r.Header.Get("X-Pay-Signature")), []byte(want)) { http.Error(w, "bad signature", 401); return }
+// 3) 解析信封，按 event_id 幂等去重；先完成幂等入账再返回 2xx
+```
+
+### 投递语义、重试与死信
+
+- **至少一次（at-least-once）**：成功投递后不再重发；worker 崩溃、租约过期或不确定结果可能造成重复投递，消费者必须按 `event_id` 幂等；事件可能乱序到达。
+- 仅 HTTP 2xx 视为成功；不跟随重定向（3xx 视为失败）；读取响应体上限 4 KiB；单次请求超时默认 10 秒。
+- 失败后递增 `attempts`，记录截断到 500 字符的 `last_error`；未达 `WEBHOOK_MAX_ATTEMPTS` 时保持 `pending` 并按退避表安排 `next_attempt_at`。
+- 默认退避（按新尝试序号）：第 1 次失败后 1 分钟、第 2 次 5 分钟、第 3 次 30 分钟、第 4 次 2 小时、第 5 次 6 小时、第 6 次起 24 小时。
+- 达到 `WEBHOOK_MAX_ATTEMPTS`（默认 7）后事件状态置 `dead`，不再自动重试（当前没有死信重放 API/后台；可查询数据库后由后续管理功能重放）。
+- worker 领取事件使用 `FOR UPDATE SKIP LOCKED` + 30 秒租约，支持多实例部署；调用外部 HTTP 不持有数据库事务/行锁。
+- 端点配置在事件入队后被删除或禁用：已入队的事件由 worker 标记 `dead`（`last_error=webhook endpoint missing/disabled`），不再投递。
+- 当前在测试/本地可通过进程内 worker 直接观察投递；没有提供 HTTP 查询 outbox 的 API。
+
+### 安全说明
+
+- 业务 API Key 仅在签发响应出现一次；数据库仅保存 `SHA-256(secret)`；日志不记录凭据/请求体。
+- Webhook secret 以 AES-256-GCM 加密后存入 `app_webhooks.secret_ciphertext`，明文仅在 `PUT .../webhook` 响应出现一次；加密主密钥来自环境变量 `WEBHOOK_ENCRYPTION_KEY`，不落库、不写日志。
+- 所有业务查询都带 `app_id` 过滤；跨租户访问订单/退款按不存在（404）处理。
+- Webhook URL 仅接受 `https://`（全局任何域名）或本地回环 `http://localhost` / `http://127.0.0.1` / `http://[::1]`；拒绝 URL userinfo 与 `#` fragment；解析 URL 后拒绝重定向。当前尚未实现出站 IP allowlist / DNS 解析后私网拦截，生产需配合受限出站网络。
+- `MOCK_PAY_ENABLED` 默认关闭；Mock 支付端点在 API 层、Service 层与 provider 层三重检查；**生产严禁开启**。
+- `ADMIN_TOKEN` 为空时管理 API 禁用；生产应使用长随机值并通过密钥管理注入。仓库不包含真实商户证书/密钥；`.env` 已忽略。
+- 资金合规：真实接入时每个经营主体应使用自己的商户号，避免资金池/二清风险；详见 persona_ar 的设计评估文档。
+
+## 数据模型
 
 - `apps(app_id PK, name, status, created_at)`
 - `app_api_keys(key_id PK, app_id, secret_hash, created_at, revoked_at)`：只保存 `SHA-256(secret)`，不保存明文。
-- `payment_orders(id PK, app_id, out_trade_no, account_ref, provider, amount_fen, currency, description, status, provider_trade_no, pay_url, expires_at, paid_at, closed_at, refunded_fen, metadata jsonb, created_at, updated_at)`；唯一 `(app_id, out_trade_no)`；渠道流水号部分唯一。
-- `refunds(id PK, app_id, order_id, app_refund_no, amount_fen, status, provider_refund_no, reason, failure_reason, created_at, updated_at, finished_at)`；唯一 `(app_id, app_refund_no)`；`refunded_fen <= amount_fen` 由 CHECK 与行锁双重保证。
-- 迁移由 `schema_migrations` 记录，使用 PostgreSQL 会话级 advisory lock 防止多实例并发迁移。
-
-## 安全说明
-
-- 业务 API Key 仅在签发响应出现一次；内存/日志/数据库不保存明文 secret。
-- 所有业务查询都带 `app_id` 过滤；跨租户访问订单/退款按不存在（404）处理。
-- Mock 支付端点不需要业务凭据（用于模拟用户付款），因此 `MOCK_PAY_ENABLED` 默认关闭，**生产严禁开启**。
-- `ADMIN_TOKEN` 为空时管理 API 禁用；生产应使用长随机值并通过密钥管理/环境变量注入。
-- 仓库不包含真实商户证书/密钥；`.env` 已忽略。
-- 资金合规：真实接入时每个经营主体应使用自己的商户号，避免资金池/二清风险；详见 persona_ar 的设计评估文档。
+- `payment_orders(id PK, app_id, out_trade_no, account_ref, provider, amount_fen, currency, description, status, provider_trade_no, pay_url, expires_at, paid_at, closed_at, refunded_fen, metadata jsonb, created_at, updated_at)`；唯一 `(app_id, out_trade_no)`；渠道流水号部分唯一（真实多商户接入时需按商户配置调整）。
+- `refunds(id PK, app_id, order_id, app_refund_no, amount_fen, status, provider_refund_no, reason, failure_reason, created_at, updated_at, finished_at)`；唯一 `(app_id, app_refund_no)`；`refunded_fen <= amount_fen` 由 CHECK 与行锁保证。
+- `app_webhooks(app_id PK, url, secret_ciphertext, enabled, created_at, updated_at)`：每 app 唯一 Webhook 端点与加密签名密钥。
+- `outbox_events(id bigserial PK, event_id unique, app_id, event_type, aggregate_id, payload jsonb, status pending/delivered/dead, attempts, next_attempt_at, last_error, created_at, delivered_at)`：部分索引 `(next_attempt_at, id) WHERE status='pending'` 支持到期领取；`(app_id, created_at, id)` 便于审计。
+- 迁移由 `schema_migrations` 记录，PostgreSQL 会话级 advisory lock 防止多实例并发迁移。
 
 ## 测试与检查
 
@@ -179,16 +288,19 @@ TEST_DATABASE_URL="postgres://payment_center:payment_center@127.0.0.1:5432/payme
 
 CI（`.github/workflows/ci.yml`）在 Postgres 18.4 service 上执行 gofmt、go vet、`go test -race -v ./...` 和 Docker 构建验证。
 
-测试覆盖：管理鉴权与签发 API Key（校验数据库仅存哈希）；下单字段/校验/幂等/冲突/租户隔离；关闭与过期；Mock 支付幂等；部分与全额退款、退款幂等与冲突、超额拦截、跨租户隔离；Postgres store 层并发支付确认、并发退款申请与并发结算；Mock 关闭时端点返回 404。
+测试覆盖：
+- API：管理鉴权、app/API Key 签发（校验数据库仅存哈希）、订单字段/校验/幂等/冲突/租户隔离、关闭/过期、Mock 支付幂等、部分/全额退款、退款幂等冲突/超额拦截/跨租户隔离、Mock 关闭 404；
+- Store：并发支付确认、过期落库、并发退款申请防并发处理中、并发结算只生效一次、超额拒绝；
+- Webhook：配置鉴权/URL 策略/未知 app；secret 加密存储且不出现在密文；加密/解密往返与篡改/错密钥拒绝；`payment.succeeded`、`order.closed`（手动与过期）、`refund.succeeded`、`refund.failed` 事件内容与 HMAC 签名校验；重复支付/重复关闭不发额外事件；首次 500 后重试成功使用相同 `event_id` 与请求体且 `attempts=2`；持续 500 达上限置 `dead` 后不再投递；secret 轮换、删除端点后不再入队事件。
 
 ## 路线图
 
-1. **真实渠道**：新增 `app_channel_configs`（每 app 商户配置/密钥引用），接入微信支付、支付宝下单与回调验签；真实渠道的 `pay_url` 与支付确认由回调驱动。
-2. **事件投递**：同事务 outbox + 签名 Webhook（`payment.succeeded`、`order.closed`、`refund.succeeded`、`refund.failed`），指数退避重试与死信重放。
-3. **异步退款与对账**：渠道退款回调、processing 状态推进、下载渠道账单与订单/退款对账、差异告警。
-4. **管理能力**：订单/退款查询与补单 API、管理界面、API Key 吊销与轮换、操作审计。
-5. **运维**：Prometheus 指标、限流、请求追踪、备份与恢复演练、多副本部署。
-6. **SDK**：提供 Go 客户端及 OpenAPI 描述，方便 persona_ar 等项目接入。
+1. **真实渠道与多商户**：`app_channel_configs`（每 app 商户配置/密钥引用/回调地址），微信支付、支付宝下单与回调验签；真实渠道的 `pay_url` 与支付确认由回调驱动，并复用 `MarkOrderPaid`/outbox 事务写入事件。
+2. **异步退款与对账**：退款回调/重试推进 `processing → success/failed`（复用现有事件入队）；下载渠道账单与订单/退款对账、差异告警。
+3. **管理与运维**：outbox 查询/死信重放 API、订单/退款补查、API Key 吊销与轮换、管理后台、审计；Prometheus 指标、限流、请求追踪。
+4. **安全加固**：Webhook 出站 IP allowlist/私网拦截、主密钥轮换与重加密迁移、密钥管理集成、备份与恢复演练。
+5. **SDK 与集成**：Go 客户端、OpenAPI、Webhook 验签辅助库；persona_ar 消费签名事件按 `event_id` 幂等更新业务账。
+6. **平台边界**：Apple IAP/Google Play Billing 遵循各自平台规则，不纳入通用支付网关范围。
 
 ## License
 

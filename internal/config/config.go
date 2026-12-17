@@ -1,6 +1,7 @@
 package config
 
 import (
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
@@ -10,14 +11,18 @@ import (
 
 // Config 是 payment_center 的运行配置（全部来自环境变量，不落库、不写日志）。
 type Config struct {
-	HTTPAddr          string
-	DatabaseURL       string
-	PublicBaseURL     string
-	AdminToken        string
-	MockPayEnabled    bool
-	OrderMinAmountFen int64
-	OrderMaxAmountFen int64
-	OrderTTL          time.Duration
+	HTTPAddr               string
+	DatabaseURL            string
+	PublicBaseURL          string
+	AdminToken             string
+	MockPayEnabled         bool
+	OrderMinAmountFen      int64
+	OrderMaxAmountFen      int64
+	OrderTTL               time.Duration
+	WebhookEncryptionKey   string
+	WebhookMaxAttempts     int
+	WebhookPollInterval    time.Duration
+	WebhookDeliveryTimeout time.Duration
 }
 
 const (
@@ -27,6 +32,16 @@ const (
 	defaultOrderTTLSeconds   = 900
 	minOrderTTLSeconds       = 60
 	maxOrderTTLSeconds       = 86400
+
+	defaultWebhookMaxAttempts    = 7
+	defaultWebhookPollSeconds    = 5
+	defaultWebhookTimeoutSeconds = 10
+	minWebhookMaxAttempts        = 1
+	maxWebhookMaxAttempts        = 20
+	minWebhookPollSeconds        = 1
+	maxWebhookPollSeconds        = 300
+	minWebhookTimeoutSeconds     = 1
+	maxWebhookTimeoutSeconds     = 60
 )
 
 // Load 从环境变量读取配置并对非法值报错。
@@ -72,15 +87,44 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	webhookKey := strings.TrimSpace(os.Getenv("WEBHOOK_ENCRYPTION_KEY"))
+	if raw, err := hex.DecodeString(webhookKey); err != nil || len(raw) != 32 {
+		return nil, fmt.Errorf("WEBHOOK_ENCRYPTION_KEY must be 64 hex characters (32 bytes)")
+	}
+	webhookAttempts, err := envInt64("WEBHOOK_MAX_ATTEMPTS", defaultWebhookMaxAttempts)
+	if err != nil {
+		return nil, err
+	}
+	if webhookAttempts < minWebhookMaxAttempts || webhookAttempts > maxWebhookMaxAttempts {
+		return nil, fmt.Errorf("WEBHOOK_MAX_ATTEMPTS must be between %d and %d", minWebhookMaxAttempts, maxWebhookMaxAttempts)
+	}
+	webhookPoll, err := envInt64("WEBHOOK_POLL_INTERVAL_SECONDS", defaultWebhookPollSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if webhookPoll < minWebhookPollSeconds || webhookPoll > maxWebhookPollSeconds {
+		return nil, fmt.Errorf("WEBHOOK_POLL_INTERVAL_SECONDS must be between %d and %d", minWebhookPollSeconds, maxWebhookPollSeconds)
+	}
+	webhookTimeout, err := envInt64("WEBHOOK_DELIVERY_TIMEOUT_SECONDS", defaultWebhookTimeoutSeconds)
+	if err != nil {
+		return nil, err
+	}
+	if webhookTimeout < minWebhookTimeoutSeconds || webhookTimeout > maxWebhookTimeoutSeconds {
+		return nil, fmt.Errorf("WEBHOOK_DELIVERY_TIMEOUT_SECONDS must be between %d and %d", minWebhookTimeoutSeconds, maxWebhookTimeoutSeconds)
+	}
 	return &Config{
-		HTTPAddr:          addr,
-		DatabaseURL:       db,
-		PublicBaseURL:     publicURL,
-		AdminToken:        strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
-		MockPayEnabled:    mock,
-		OrderMinAmountFen: minAmount,
-		OrderMaxAmountFen: maxAmount,
-		OrderTTL:          time.Duration(ttlSeconds) * time.Second,
+		HTTPAddr:               addr,
+		DatabaseURL:            db,
+		PublicBaseURL:          publicURL,
+		AdminToken:             strings.TrimSpace(os.Getenv("ADMIN_TOKEN")),
+		MockPayEnabled:         mock,
+		OrderMinAmountFen:      minAmount,
+		OrderMaxAmountFen:      maxAmount,
+		OrderTTL:               time.Duration(ttlSeconds) * time.Second,
+		WebhookEncryptionKey:   webhookKey,
+		WebhookMaxAttempts:     int(webhookAttempts),
+		WebhookPollInterval:    time.Duration(webhookPoll) * time.Second,
+		WebhookDeliveryTimeout: time.Duration(webhookTimeout) * time.Second,
 	}, nil
 }
 
