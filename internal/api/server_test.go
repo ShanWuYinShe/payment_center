@@ -373,8 +373,12 @@ func TestAPIEndToEnd(t *testing.T) {
 		t.Fatalf("mock pay replay status=%d body=%s", status, body)
 	}
 	paid2 := decode[orderResp](t, body)
-	if paid2.PaidAt == nil || !paid2.PaidAt.Equal(*paid.PaidAt) || paid2.ProviderTradeNo != paid.ProviderTradeNo {
+	if paid2.PaidAt == nil || paid2.ProviderTradeNo != paid.ProviderTradeNo {
 		t.Fatalf("mock pay replay changed payment data: %+v vs %+v", paid2, paid)
+	}
+	// Postgres timestamptz 为微秒精度，而首次响应来自内存纳秒时间；用 1ms 容差比较。
+	if diff := paid2.PaidAt.Sub(*paid.PaidAt); diff < -time.Millisecond || diff > time.Millisecond {
+		t.Fatalf("mock pay replay changed paid_at by %v: %v vs %v", diff, *paid2.PaidAt, *paid.PaidAt)
 	}
 
 	// close pending order + close idempotency + mock pay rejected on closed
@@ -400,8 +404,11 @@ func TestAPIEndToEnd(t *testing.T) {
 		t.Fatalf("close order replay status=%d body=%s", status, body)
 	}
 	closed2 := decode[orderResp](t, body)
-	if closed2.Status != "closed" || closed2.ClosedAt == nil || !closed2.ClosedAt.Equal(*closed.ClosedAt) {
-		t.Errorf("close replay changed closed_at: %+v vs %+v", closed2, closed)
+	if closed2.Status != "closed" || closed2.ClosedAt == nil {
+		t.Fatalf("close replay changed order state: %+v vs %+v", closed2, closed)
+	}
+	if diff := closed2.ClosedAt.Sub(*closed.ClosedAt); diff < -time.Millisecond || diff > time.Millisecond {
+		t.Errorf("close replay changed closed_at by %v: %v vs %v", diff, *closed2.ClosedAt, *closed.ClosedAt)
 	}
 	status, body = env.do(t, "POST", "/v1/mock/pay/"+closeOrder.ID, nil, nil)
 	expectError(t, status, body, http.StatusConflict, "order_not_pending")
