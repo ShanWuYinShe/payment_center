@@ -1,0 +1,9 @@
+.agents/
+.env
+.env.*
+!.env.example
+/bin/
+/dist/
+coverage.out
+*.test
+*.log
