@@ -112,6 +112,13 @@ func (s *Service) ConfigureWebhook(ctx context.Context, appID, rawURL string) (*
 	if s.webhookCipher == nil {
 		return nil, domain.ErrWebhookUnavailable
 	}
+	app, err := s.store.GetApp(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if app.Status != domain.AppStatusActive {
+		return nil, domain.ErrAppDisabled
+	}
 	endpointURL, err := validateWebhookURL(rawURL)
 	if err != nil {
 		return nil, err

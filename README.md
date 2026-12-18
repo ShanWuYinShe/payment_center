@@ -25,7 +25,7 @@
 | 能力 | 状态 |
 | --- | --- |
 | PostgreSQL 版本化迁移（`0001_init.sql`、`0002_webhooks.sql`、`0003_outbox_admin.sql`） | 已实现 |
-| 多租户 `app` 创建、API Key 签发（仅存 secret 哈希） | 已实现 |
+| 多租户 `app` 创建、API Key 签发（仅存 secret 哈希）、API Key 元数据列表/吊销、app 禁用/启用 | 已实现 |
 | 支付订单：创建（按 `out_trade_no` 幂等）、按订单号/业务单号查询、关闭、过期惰性关闭、Mock 支付确认（幂等） | 已实现 |
 | 退款：按 `app_refund_no` 幂等、部分/全额退款、超退拦截、处理中拦截、Mock 即时成功结算 | 已实现 |
 | 同一订单并发支付确认、并发退款申请、并发结算保护（行锁 + 约束） | 已实现并有集成测试 |
@@ -36,7 +36,7 @@
 | Webhook worker：HMAC-SHA256 签名、至少一次投递、失败退避重试、达到上限置 `dead` | 已实现 |
 | Outbox 管理 API：事件过滤/游标分页查询；仅 `dead` 事件可人工重放（保留 `event_id`/payload，记录 `replay_count`/`last_replayed_at`） | 已实现 |
 | 真实微信/支付宝下单、回调验签、多商户配置、异步退款回调、渠道对账 | 未实现（路线图） |
-| 管理后台、API Key 吊销、限流/指标/Tracing、SDK | 未实现（路线图） |
+| 管理后台、API Key 轮换编排/过期策略、限流/指标/Tracing、SDK | 未实现（路线图） |
 
 ## 目录结构
 
@@ -107,6 +107,18 @@ curl -sS -X POST http://127.0.0.1:8080/v1/admin/apps \
 curl -sS -X POST http://127.0.0.1:8080/v1/admin/apps/persona_ar/keys \
   -H "X-Admin-Token: $ADMIN_TOKEN"
 
+# 列出/查看 app；PATCH 禁用或启用 app（status: active|disabled）
+curl -sS http://127.0.0.1:8080/v1/admin/apps -H "X-Admin-Token: $ADMIN_TOKEN"
+curl -sS -X PATCH http://127.0.0.1:8080/v1/admin/apps/persona_ar \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"status":"disabled"}'
+
+# 列出 app 的 API Key 元数据（不返回 secret/哈希）；吊销指定 key（幂等，保留首次 revoked_at）
+curl -sS http://127.0.0.1:8080/v1/admin/apps/persona_ar/keys \
+  -H "X-Admin-Token: $ADMIN_TOKEN"
+curl -sS -X POST http://127.0.0.1:8080/v1/admin/apps/persona_ar/keys/$KEY_ID/revoke \
+  -H "X-Admin-Token: $ADMIN_TOKEN"
+
 # 设置/替换 Webhook URL 并轮换签名 secret（secret 明文只在本次响应出现一次，以 whsec_ 开头）
 curl -sS -X PUT http://127.0.0.1:8080/v1/admin/apps/persona_ar/webhook \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
@@ -128,6 +140,8 @@ curl -sS -X POST "http://127.0.0.1:8080/v1/admin/outbox-events/$EVENT_ID/replay"
 `PUT .../webhook` 返回 `{"app_id","url","secret","created_at","updated_at"}`。每个 app 当前只有一个 Webhook 端点；重复 `PUT` 会替换 URL 并生成新 secret（旧 secret 立即失效）。配置第二个 app 的 Webhook 不影响其他 app。
 
 `GET /v1/admin/outbox-events` 返回 `{"events":[...],"next_before_id":...}`：事件按 `id` 倒序；`status` 只接受 `pending|delivered|dead`，`event_type` 只接受当前已支持的四类事件，`app_id`/`aggregate_id` 需符合格式；非法过滤或分页参数返回 400 `invalid_request`。`POST .../replay` 返回更新后的完整事件记录。
+
+租户与凭据：`GET /v1/admin/apps` 返回 `{"apps":[...]}`（按 app_id 升序）；`GET /v1/admin/apps/{appID}` 返回单个 app；`PATCH .../{appID}` 仅接受 `{"status":"active"|"disabled"}`（幂等，其他值 400 `invalid_request`）。`GET .../keys` 返回 `{"keys":[...]}`，仅含 `key_id`/`app_id`/`created_at`/`revoked_at`，不返回 secret 哈希或明文；`POST .../keys/{keyID}/revoke` 幂等并保留首次 `revoked_at`，跨 app 或不存在按 404 `key_not_found` / `app_not_found`。禁用 app 后其所有 API Key 认证立即 401，且不可签发新 key 或配置 Webhook（409 `app_disabled`）；重新启用后未吊销 key 恢复可用，已吊销 key 永久无效，需签发新 key。密钥轮换步骤：先签发新 key 并部署到业务方，再吊销旧 key。
 
 ### 业务 API（`Authorization: Bearer pc_<key_id>.<secret>`）
 
@@ -176,8 +190,8 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refunds \
 | 400 | `invalid_request` / `invalid_amount` / `invalid_currency` / `invalid_provider` | 请求参数/URL/渠道名不合法 |
 | 401 | `unauthorized` | 缺少/错误 API Key 或 Admin Token |
 | 403 | `admin_disabled` | 未配置 `ADMIN_TOKEN` |
-| 404 | `order_not_found` / `refund_not_found` / `app_not_found` / `webhook_not_found` / `outbox_event_not_found` | 资源不存在，或订单/退款不属于当前 app |
-| 409 | `app_exists` / `key_exists` / `idempotency_conflict` / `order_not_pending` / `order_expired` / `order_not_paid` / `refund_in_progress` / `refund_exceeds_amount` / `refund_not_processing` / `outbox_not_replayable` | 状态冲突或幂等参数冲突 |
+| 404 | `order_not_found` / `refund_not_found` / `app_not_found` / `key_not_found` / `webhook_not_found` / `outbox_event_not_found` | 资源不存在，或订单/退款/Key 不属于当前 app |
+| 409 | `app_exists` / `app_disabled` / `key_exists` / `idempotency_conflict` / `order_not_pending` / `order_expired` / `order_not_paid` / `refund_in_progress` / `refund_exceeds_amount` / `refund_not_processing` / `outbox_not_replayable` | 状态冲突或幂等参数冲突 |
 | 502 | `provider_error` | 渠道调用失败（当前 Mock 不会触发） |
 | 503 | `provider_unavailable` / `webhook_unavailable` | 渠道未启用（如 `MOCK_PAY_ENABLED=false`）或 Webhook 加密器未配置 |
 
@@ -278,7 +292,7 @@ if !hmac.Equal([]byte(r.Header.Get("X-Pay-Signature")), []byte(want)) { http.Err
 
 ### 安全说明
 
-- 业务 API Key 仅在签发响应出现一次；数据库仅保存 `SHA-256(secret)`；日志不记录凭据/请求体。
+- 业务 API Key 仅在签发响应出现一次；数据库仅保存 `SHA-256(secret)`；日志不记录凭据/请求体。 吊销 API Key 保留首次 `revoked_at` 并立即令认证 401；禁用 app 令其全部 key 立即 401、不可签发新 key/配置 Webhook，重新启用不恢复已吊销 key。
 - Webhook secret 以 AES-256-GCM 加密后存入 `app_webhooks.secret_ciphertext`，明文仅在 `PUT .../webhook` 响应出现一次；加密主密钥来自环境变量 `WEBHOOK_ENCRYPTION_KEY`，不落库、不写日志。
 - 所有业务查询都带 `app_id` 过滤；跨租户访问订单/退款按不存在（404）处理。
 - Webhook URL 仅接受 `https://`（全局任何域名）或本地回环 `http://localhost` / `http://127.0.0.1` / `http://[::1]`；拒绝 URL userinfo 与 `#` fragment；解析 URL 后拒绝重定向。当前尚未实现出站 IP allowlist / DNS 解析后私网拦截，生产需配合受限出站网络。
@@ -310,6 +324,7 @@ CI（`.github/workflows/ci.yml`）在 Postgres 18.4 service 上执行 gofmt、go
 
 测试覆盖：
 - API：管理鉴权、app/API Key 签发（校验数据库仅存哈希）、订单字段/校验/幂等/冲突/租户隔离、关闭/过期、Mock 支付幂等、部分/全额退款、退款幂等冲突/超额拦截/跨租户隔离、Mock 关闭 404；
+- 租户生命周期：app 列表（升序）/单项查询/PATCH 状态（禁用、幂等、非法 400、未知 404）；API Key 列表不泄漏 secret 明文/哈希（仅元数据）；吊销后旧 key 401 且幂等保留首次 `revoked_at`；跨 app 吊销 404 `key_not_found` 且不影响他 app key；禁用 app 后有效 key 全部 401、签发新 key/配置 Webhook 返回 409 `app_disabled`；重新启用后未吊销 key 恢复、已吊销 key 仍无效、可签发新 key。
 - Store：并发支付确认、过期落库、并发退款申请防并发处理中、并发结算只生效一次、超额拒绝；
 - Webhook：配置鉴权/URL 策略/未知 app；secret 加密存储且不出现在密文；加密/解密往返与篡改/错密钥拒绝；`payment.succeeded`、`order.closed`（手动与过期）、`refund.succeeded`、`refund.failed` 事件内容与 HMAC 签名校验；重复支付/重复关闭不发额外事件；首次 500 后重试成功使用相同 `event_id` 与请求体且 `attempts=2`；持续 500 达上限置 `dead` 后不再投递；secret 轮换、删除端点后不再入队事件。
 - Outbox 管理：列表/过滤（status、event_type、aggregate_id、app_id 空结果 `events:[]`）/limit+before_id 游标分页、无 Admin Token 401；非法过滤/分页参数 400；未知/非法 eventID、已 delivered 事件重放 404/400/409；并发重放 5 个请求仅 1 个 200、其余 409；重放后 `status=pending, attempts=0, replay_count=1, last_replayed_at` 非空、payload/event_id 保持不变；worker 按当前端点 secret 重新签名投递后 `status=delivered, attempts=1`，再次重放被拒且不再投递。
@@ -318,7 +333,7 @@ CI（`.github/workflows/ci.yml`）在 Postgres 18.4 service 上执行 gofmt、go
 
 1. **真实渠道与多商户**：`app_channel_configs`（每 app 商户配置/密钥引用/回调地址），微信支付、支付宝下单与回调验签；真实渠道的 `pay_url` 与支付确认由回调驱动，并复用 `MarkOrderPaid`/outbox 事务写入事件。
 2. **异步退款与对账**：退款回调/重试推进 `processing → success/failed`（复用现有事件入队）；下载渠道账单与订单/退款对账、差异告警。
-3. **管理与运维**：订单/退款补查、API Key 吊销与轮换、管理后台、审计；Prometheus 指标、限流、请求追踪。
+3. **管理与运维**：订单/退款补查、管理后台、操作审计、API Key 轮换编排与过期策略；Prometheus 指标、限流、请求追踪。
 4. **安全加固**：Webhook 出站 IP allowlist/私网拦截、主密钥轮换与重加密迁移、密钥管理集成、备份与恢复演练。
 5. **SDK 与集成**：Go 客户端、OpenAPI、Webhook 验签辅助库；persona_ar 消费签名事件按 `event_id` 幂等更新业务账。
 6. **平台边界**：Apple IAP/Google Play Billing 遵循各自平台规则，不纳入通用支付网关范围。

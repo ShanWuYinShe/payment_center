@@ -134,6 +134,13 @@ func (s *Service) CreateApp(ctx context.Context, appID, name string) (*domain.Ap
 
 // IssueAPIKey 为 app 签发 API Key；secret 明文只在返回值出现一次，数据库只存哈希。
 func (s *Service) IssueAPIKey(ctx context.Context, appID string) (*IssuedAPIKey, error) {
+	app, err := s.store.GetApp(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if app.Status != domain.AppStatusActive {
+		return nil, domain.ErrAppDisabled
+	}
 	keyID := "key_" + randomHex(8)
 	secret := randomHex(32)
 	sum := sha256.Sum256([]byte(secret))

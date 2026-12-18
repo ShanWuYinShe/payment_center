@@ -29,4 +29,6 @@ var (
 	ErrWebhookNotFound     = errors.New("webhook endpoint not found")
 	ErrOutboxEventNotFound = errors.New("outbox event not found")
 	ErrOutboxNotReplayable = errors.New("outbox event not replayable")
+	ErrAppDisabled         = errors.New("app is disabled")
+	ErrKeyNotFound         = errors.New("api key not found")
 )
