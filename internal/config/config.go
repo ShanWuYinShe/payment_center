@@ -24,6 +24,7 @@ type Config struct {
 	WebhookPollInterval    time.Duration
 	WebhookDeliveryTimeout time.Duration
 	WechatAPIBase          string
+	AlipayGateway          string
 }
 
 const (
@@ -120,6 +121,13 @@ func Load() (*Config, error) {
 	if !strings.HasPrefix(wechatAPIBase, "https://") && !strings.HasPrefix(wechatAPIBase, "http://") {
 		return nil, fmt.Errorf("WECHAT_API_BASE must start with http:// or https://")
 	}
+	alipayGateway := strings.TrimSpace(os.Getenv("ALIPAY_GATEWAY"))
+	if alipayGateway == "" {
+		alipayGateway = "https://openapi.alipay.com/gateway.do"
+	}
+	if !strings.HasPrefix(alipayGateway, "https://") && !strings.HasPrefix(alipayGateway, "http://") {
+		return nil, fmt.Errorf("ALIPAY_GATEWAY must start with http:// or https://")
+	}
 	return &Config{
 		HTTPAddr:               addr,
 		DatabaseURL:            db,
@@ -134,6 +142,7 @@ func Load() (*Config, error) {
 		WebhookPollInterval:    time.Duration(webhookPoll) * time.Second,
 		WebhookDeliveryTimeout: time.Duration(webhookTimeout) * time.Second,
 		WechatAPIBase:          wechatAPIBase,
+		AlipayGateway:          alipayGateway,
 	}, nil
 }
 

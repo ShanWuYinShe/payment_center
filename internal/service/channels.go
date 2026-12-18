@@ -24,6 +24,14 @@ type WechatChannelInput struct {
 	PlatformPublicKeyPEM string `json:"platform_public_key_pem"`
 }
 
+// AlipayChannelInput 是配置支付宝渠道的 Admin 请求体；字段均属敏感凭据，加密存储、不回显。
+// AppID 是支付宝开放平台应用 ID；PublicKeyPEM 是支付宝公钥（用于回调验签）。
+type AlipayChannelInput struct {
+	AppID         string `json:"app_id"`
+	PrivateKeyPEM string `json:"private_key_pem"`
+	PublicKeyPEM  string `json:"public_key_pem"`
+}
+
 // ChannelMetadata 是渠道配置列表返回的元数据（不包含任何密钥/凭据密文）。
 type ChannelMetadata struct {
 	AppID        string    `json:"app_id"`
@@ -96,9 +104,60 @@ func (s *Service) ConfigureWechatChannel(ctx context.Context, appID string, in W
 	}, nil
 }
 
+func normalizeAlipayChannelInput(in AlipayChannelInput) (AlipayChannelInput, error) {
+	in.AppID = strings.TrimSpace(in.AppID)
+	in.PrivateKeyPEM = strings.TrimSpace(in.PrivateKeyPEM)
+	in.PublicKeyPEM = strings.TrimSpace(in.PublicKeyPEM)
+	if in.AppID == "" || len(in.AppID) > 64 {
+		return in, fmt.Errorf("%w: alipay app_id is required and within length limits", domain.ErrInvalidRequest)
+	}
+	if in.PrivateKeyPEM == "" || in.PublicKeyPEM == "" || len(in.PrivateKeyPEM) > maxChannelPEMBytes || len(in.PublicKeyPEM) > maxChannelPEMBytes {
+		return in, fmt.Errorf("%w: alipay private_key_pem and public_key_pem are required and at most %d bytes", domain.ErrInvalidRequest, maxChannelPEMBytes)
+	}
+	if _, err := provider.NewAlipay(provider.AlipayConfig{AppID: in.AppID, PrivateKeyPEM: in.PrivateKeyPEM, PublicKeyPEM: in.PublicKeyPEM}); err != nil {
+		return in, fmt.Errorf("%w: %s", domain.ErrInvalidRequest, err.Error())
+	}
+	return in, nil
+}
+
+// ConfigureAlipayChannel 校验并加密保存 app 的支付宝 WAP 商户配置（upsert；app 必须 active）。
+// 响应只含非敏感元数据，不会回显任何密钥或密文。
+func (s *Service) ConfigureAlipayChannel(ctx context.Context, appID string, in AlipayChannelInput) (*ChannelMetadata, error) {
+	app, err := s.store.GetApp(ctx, appID)
+	if err != nil {
+		return nil, err
+	}
+	if app.Status != domain.AppStatusActive {
+		return nil, domain.ErrAppDisabled
+	}
+	if s.webhookCipher == nil {
+		return nil, domain.ErrWebhookUnavailable
+	}
+	clean, err := normalizeAlipayChannelInput(in)
+	if err != nil {
+		return nil, err
+	}
+	payload, err := json.Marshal(clean)
+	if err != nil {
+		return nil, err
+	}
+	ciphertext, err := s.webhookCipher.Encrypt(string(payload))
+	if err != nil {
+		return nil, err
+	}
+	rec, err := s.store.UpsertAppChannelConfig(ctx, appID, domain.ProviderAlipay, ciphertext)
+	if err != nil {
+		return nil, err
+	}
+	return &ChannelMetadata{
+		AppID: rec.AppID, Provider: rec.Provider, ChannelAppID: clean.AppID,
+		Enabled: rec.Enabled, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt,
+	}, nil
+}
+
 func (s *Service) channelMetadata(rec domain.AppChannelConfig) (*ChannelMetadata, error) {
 	meta := &ChannelMetadata{AppID: rec.AppID, Provider: rec.Provider, Enabled: rec.Enabled, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt}
-	if rec.Provider != domain.ProviderWechat {
+	if rec.Provider != domain.ProviderWechat && rec.Provider != domain.ProviderAlipay {
 		return meta, nil
 	}
 	if s.webhookCipher == nil {
@@ -108,11 +167,19 @@ func (s *Service) channelMetadata(rec domain.AppChannelConfig) (*ChannelMetadata
 	if err != nil {
 		return nil, fmt.Errorf("%w: channel configuration unreadable", domain.ErrProviderUnavailable)
 	}
-	var in WechatChannelInput
+	if rec.Provider == domain.ProviderWechat {
+		var in WechatChannelInput
+		if err := json.Unmarshal([]byte(plain), &in); err != nil {
+			return nil, fmt.Errorf("%w: channel configuration invalid", domain.ErrProviderUnavailable)
+		}
+		meta.ChannelAppID, meta.MchID, meta.SerialNo = in.AppID, in.MchID, in.SerialNo
+		return meta, nil
+	}
+	var in AlipayChannelInput
 	if err := json.Unmarshal([]byte(plain), &in); err != nil {
 		return nil, fmt.Errorf("%w: channel configuration invalid", domain.ErrProviderUnavailable)
 	}
-	meta.ChannelAppID, meta.MchID, meta.SerialNo = in.AppID, in.MchID, in.SerialNo
+	meta.ChannelAppID = in.AppID
 	return meta, nil
 }
 
@@ -136,7 +203,7 @@ func (s *Service) ListChannels(ctx context.Context, appID string) ([]ChannelMeta
 // RemoveChannel 删除 app 的渠道配置；仅支持当前已接入的渠道，幂等。
 func (s *Service) RemoveChannel(ctx context.Context, appID, providerName string) error {
 	providerName = strings.ToLower(strings.TrimSpace(providerName))
-	if providerName != domain.ProviderWechat {
+	if providerName != domain.ProviderWechat && providerName != domain.ProviderAlipay {
 		return fmt.Errorf("%w: provider %q is not supported", domain.ErrInvalidProvider, providerName)
 	}
 	return s.store.DeleteAppChannelConfig(ctx, appID, providerName)
@@ -188,18 +255,54 @@ func (s *Service) wechatProviderForApp(ctx context.Context, appID string) (*prov
 	return p, nil
 }
 
+func (s *Service) alipayProviderForApp(ctx context.Context, appID string) (*provider.Alipay, error) {
+	if s.webhookCipher == nil {
+		return nil, domain.ErrProviderUnavailable
+	}
+	rec, err := s.store.GetAppChannelConfig(ctx, appID, domain.ProviderAlipay)
+	if errors.Is(err, domain.ErrChannelNotFound) {
+		return nil, domain.ErrProviderUnavailable
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !rec.Enabled {
+		return nil, domain.ErrProviderUnavailable
+	}
+	plain, err := s.webhookCipher.Decrypt(rec.ConfigCiphertext)
+	if err != nil {
+		return nil, fmt.Errorf("%w: channel configuration unreadable", domain.ErrProviderUnavailable)
+	}
+	var in AlipayChannelInput
+	if err := json.Unmarshal([]byte(plain), &in); err != nil {
+		return nil, fmt.Errorf("%w: channel configuration invalid", domain.ErrProviderUnavailable)
+	}
+	p, err := provider.NewAlipay(provider.AlipayConfig{
+		AppID: in.AppID, PrivateKeyPEM: in.PrivateKeyPEM, PublicKeyPEM: in.PublicKeyPEM,
+		NotifyURL: strings.TrimRight(s.publicBaseURL, "/") + "/v1/callbacks/alipay/" + appID + "/notify",
+		Gateway:   s.alipayGateway,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("%w: alipay channel configuration invalid", domain.ErrProviderUnavailable)
+	}
+	return p, nil
+}
+
 func (s *Service) providerForApp(ctx context.Context, appID, name string) (provider.Provider, error) {
 	if p, ok := s.providers[name]; ok {
 		return p, nil
 	}
-	if name == domain.ProviderWechat {
+	switch name {
+	case domain.ProviderWechat:
 		return s.wechatProviderForApp(ctx, appID)
+	case domain.ProviderAlipay:
+		return s.alipayProviderForApp(ctx, appID)
 	}
 	return nil, domain.ErrInvalidProvider
 }
 
 func (s *Service) supportsProvider(name string) bool {
-	if name == domain.ProviderWechat {
+	if name == domain.ProviderWechat || name == domain.ProviderAlipay {
 		return true
 	}
 	_, ok := s.providers[name]

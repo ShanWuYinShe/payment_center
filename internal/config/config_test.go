@@ -22,6 +22,7 @@ func setValidBaseEnv(t *testing.T) {
 	t.Setenv("WEBHOOK_POLL_INTERVAL_SECONDS", "")
 	t.Setenv("WEBHOOK_DELIVERY_TIMEOUT_SECONDS", "")
 	t.Setenv("WECHAT_API_BASE", "")
+	t.Setenv("ALIPAY_GATEWAY", "")
 }
 
 func TestLoadWebhookDefaultsAndOverrides(t *testing.T) {
@@ -39,10 +40,14 @@ func TestLoadWebhookDefaultsAndOverrides(t *testing.T) {
 	if cfg.WechatAPIBase != "https://api.mch.weixin.qq.com" {
 		t.Fatalf("default WechatAPIBase = %q", cfg.WechatAPIBase)
 	}
+	if cfg.AlipayGateway != "https://openapi.alipay.com/gateway.do" {
+		t.Fatalf("default AlipayGateway = %q", cfg.AlipayGateway)
+	}
 	t.Setenv("WEBHOOK_MAX_ATTEMPTS", "3")
 	t.Setenv("WEBHOOK_POLL_INTERVAL_SECONDS", "2")
 	t.Setenv("WEBHOOK_DELIVERY_TIMEOUT_SECONDS", "4")
 	t.Setenv("WECHAT_API_BASE", "https://sandbox.example.test/")
+	t.Setenv("ALIPAY_GATEWAY", "https://sandbox.alipay.example/gateway.do")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatalf("Load overrides: %v", err)
@@ -53,6 +58,9 @@ func TestLoadWebhookDefaultsAndOverrides(t *testing.T) {
 	if cfg.WechatAPIBase != "https://sandbox.example.test" {
 		t.Fatalf("WechatAPIBase override = %q", cfg.WechatAPIBase)
 	}
+	if cfg.AlipayGateway != "https://sandbox.alipay.example/gateway.do" {
+		t.Fatalf("AlipayGateway override = %q", cfg.AlipayGateway)
+	}
 }
 
 func TestLoadRejectsInvalidWechatAPIBase(t *testing.T) {
@@ -60,6 +68,14 @@ func TestLoadRejectsInvalidWechatAPIBase(t *testing.T) {
 	t.Setenv("WECHAT_API_BASE", "ftp://invalid.example")
 	if _, err := Load(); err == nil {
 		t.Fatalf("Load should reject WECHAT_API_BASE with unsupported scheme")
+	}
+}
+
+func TestLoadRejectsInvalidAlipayGateway(t *testing.T) {
+	setValidBaseEnv(t)
+	t.Setenv("ALIPAY_GATEWAY", "ftp://invalid.example/gateway.do")
+	if _, err := Load(); err == nil {
+		t.Fatalf("Load should reject ALIPAY_GATEWAY with unsupported scheme")
 	}
 }
 

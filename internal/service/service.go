@@ -53,6 +53,8 @@ type Options struct {
 	PublicBaseURL string
 	// WechatAPIBase 是微信支付 API 基址；为空默认 https://api.mch.weixin.qq.com。
 	WechatAPIBase string
+	// AlipayGateway 是支付宝开放平台网关；为空默认 https://openapi.alipay.com/gateway.do。
+	AlipayGateway string
 }
 
 // Service 编排支付订单/退款状态机与渠道调用。
@@ -71,6 +73,7 @@ type Service struct {
 	webhookClient      *http.Client
 	publicBaseURL      string
 	wechatAPIBase      string
+	alipayGateway      string
 }
 
 // New 创建 Service；providers 按 Name 注册。
@@ -102,6 +105,9 @@ func New(st *store.Store, providers []provider.Provider, opts Options) *Service 
 	if strings.TrimSpace(opts.WechatAPIBase) == "" {
 		opts.WechatAPIBase = "https://api.mch.weixin.qq.com"
 	}
+	if strings.TrimSpace(opts.AlipayGateway) == "" {
+		opts.AlipayGateway = "https://openapi.alipay.com/gateway.do"
+	}
 	client := &http.Client{
 		Timeout: opts.WebhookDeliveryTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -116,6 +122,7 @@ func New(st *store.Store, providers []provider.Provider, opts Options) *Service 
 		webhookLease: opts.WebhookLease, webhookBackoff: opts.WebhookBackoff, webhookClient: client,
 		publicBaseURL: strings.TrimRight(strings.TrimSpace(opts.PublicBaseURL), "/"),
 		wechatAPIBase: strings.TrimRight(strings.TrimSpace(opts.WechatAPIBase), "/"),
+		alipayGateway: strings.TrimSpace(opts.AlipayGateway),
 	}
 	for _, p := range providers {
 		if p != nil {

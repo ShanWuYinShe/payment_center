@@ -42,6 +42,7 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/channels/{provider}", s.adminOnly(s.handleDeleteChannel))
 	mux.HandleFunc("POST /v1/callbacks/wechat/{appID}/payment", s.wechatCallbackHandler("payment"))
 	mux.HandleFunc("POST /v1/callbacks/wechat/{appID}/refund", s.wechatCallbackHandler("refund"))
+	mux.HandleFunc("POST /v1/callbacks/alipay/{appID}/notify", s.alipayCallbackHandler())
 	mux.HandleFunc("GET /v1/admin/outbox-events", s.adminOnly(s.handleListOutboxEvents))
 	mux.HandleFunc("POST /v1/admin/outbox-events/{eventID}/replay", s.adminOnly(s.handleReplayOutboxEvent))
 	mux.HandleFunc("POST /v1/payment-orders", s.appAuth(s.handleCreateOrder))
@@ -218,16 +219,29 @@ func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handlePutChannel(w http.ResponseWriter, r *http.Request) {
 	providerName := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
-	if providerName != domain.ProviderWechat {
+	var (
+		meta *service.ChannelMetadata
+		err  error
+	)
+	switch providerName {
+	case domain.ProviderWechat:
+		var req service.WechatChannelInput
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+			return
+		}
+		meta, err = s.svc.ConfigureWechatChannel(r.Context(), r.PathValue("appID"), req)
+	case domain.ProviderAlipay:
+		var req service.AlipayChannelInput
+		if err := decodeJSON(w, r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+			return
+		}
+		meta, err = s.svc.ConfigureAlipayChannel(r.Context(), r.PathValue("appID"), req)
+	default:
 		writeError(w, http.StatusBadRequest, "invalid_provider", "provider is not supported")
 		return
 	}
-	var req service.WechatChannelInput
-	if err := decodeJSON(w, r, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return
-	}
-	meta, err := s.svc.ConfigureWechatChannel(r.Context(), r.PathValue("appID"), req)
 	if err != nil {
 		s.writeServiceError(w, r, err)
 		return
@@ -273,6 +287,35 @@ func (s *Server) wechatCallbackHandler(kind string) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"code": "SUCCESS", "message": "成功"})
+	}
+}
+
+func (s *Server) alipayCallbackHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		appID := r.PathValue("appID")
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if err := r.ParseForm(); err != nil {
+			log.Printf("[alipay callback] app=%s rejected: form parse failed", appID)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("failure"))
+			return
+		}
+		err := s.svc.HandleAlipayNotify(r.Context(), appID, r.PostForm)
+		if err != nil {
+			log.Printf("[alipay callback] app=%s rejected: %v", appID, err)
+			status := http.StatusBadRequest
+			if errors.Is(err, domain.ErrProviderUnavailable) {
+				status = http.StatusServiceUnavailable
+			}
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(status)
+			_, _ = w.Write([]byte("failure"))
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("success"))
 	}
 }
 
