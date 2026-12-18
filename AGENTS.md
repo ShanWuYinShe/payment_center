@@ -4,8 +4,8 @@
 - 金额一律整数分（`amount_fen`，`int64`），禁止浮点；所有业务查询必须带 `app_id` 隔离租户。
 - 状态迁移必须在事务内完成并加行锁/唯一约束：支付确认幂等、退款不得超退、重复回调不得重复变更。
 - 数据库变更：新增版本化 SQL 迁移文件（`internal/store/migrations/NNNN_*.sql`），不要修改已发布的迁移。
-- 密钥与凭据：仓库禁止提交真实商户密钥/证书、`.env`、API 密钥明文或日志中的凭据。`MOCK_PAY_ENABLED` 仅用于本地/测试，生产必须关闭。`WEBHOOK_ENCRYPTION_KEY` 是 Webhook secret 与渠道凭据共用主密钥；各 app Webhook secret 只在配置响应出现一次；微信渠道凭据（APIv3 key、商户私钥、平台公钥等）整包 AES-256-GCM 加密入库，Admin API/列表只返回非敏感元数据，不得回显密钥、PEM 或密文，也不得写入日志。
-- 真实渠道：目前仅微信支付 H5 适配器已实现，并用 mock 上游/测试 RSA 密钥验证；未使用真实商户号实盘联调、未接入支付宝/对账前，不要宣称具备真实收款能力。公开 mock 支付端点仅用于本地/测试。
+- 密钥与凭据：仓库禁止提交真实商户密钥/证书、`.env`、API 密钥明文或日志中的凭据。`MOCK_PAY_ENABLED` 仅用于本地/测试，生产必须关闭。`WEBHOOK_ENCRYPTION_KEY` 是 Webhook secret 与渠道凭据共用主密钥；各 app Webhook secret 只在配置响应出现一次；微信/支付宝渠道凭据（APIv3 key、商户私钥、平台/支付宝公钥等）整包 AES-256-GCM 加密入库，Admin API/列表只返回非敏感元数据，不得回显密钥、PEM 或密文，也不得写入日志。
+- 真实渠道：微信支付 H5 与支付宝 WAP 渠道适配器已实现，但仅用 mock 上游/测试 RSA 密钥验证；未使用真实商户号实盘联调、未完成对账前，不要宣称具备真实收款能力。公开 mock 支付端点仅用于本地/测试。
 - Webhook/outbox：
   - 事件写入（outbox）必须与对应状态变更在同一数据库事务；仅当 app 已配置且启用 Webhook 端点时入队。
   - 事件信封固定为 `{event_id,type,occurred_at,app_id,data}`；`event_id` 全局唯一；消费者按 `event_id` 幂等。
@@ -15,12 +15,15 @@
   - Webhook URL 仅允许 `https://`，本地/测试允许回环地址的 `http://`；拒绝 userinfo 与 fragment；改动白名单需补测试。
 - Outbox 管理 API（`/v1/admin/outbox-events`）：仅 Admin Token 可访问；列表按 `id` 倒序，过滤条件限定合法取值，`before_id` 游标、`limit` 1–100；仅 `dead` 事件可重放，重放保留 `event_id`/payload 并重置 `attempts=0`/`last_error`/`delivered_at`，累加 `replay_count` 并记录 `last_replayed_at`；不得允许重放 `delivered`/`pending` 或删除事件行；并发重放靠行锁只允许一个成功，测试需覆盖。
 - 凭据生命周期：API Key 列表响应不得包含 secret 哈希/明文；吊销幂等并保留首次 `revoked_at`；禁用 app 后所有 key 认证 401、不可签发新 key 或配置 Webhook，重新启用后未吊销 key 恢复而已吊销 key 永久无效；轮换采用签发新 key 后吊销旧 key。
-- 渠道配置与调用（微信 H5）：
-  - `app_channel_configs` 主键 `(app_id, provider)`；`PUT/DELETE /v1/admin/apps/{appID}/channels/{provider}` 仅 Admin Token 且仅支持 `wechat`；禁用 app（`app_disabled`）不可配置；重复 PUT 替换/轮换凭据，DELETE 幂等。
-  - 渠道 provider 按 `(appID, provider)` 动态构造：`mock` 用全局实例；`wechat` 无配置/配置损坏 → `ErrProviderUnavailable`（新订单在落库前 503，不创建订单；退款失败并 503）。`provider` 白名单为 `mock`、`wechat`。
+- 渠道配置与调用（微信 H5 / 支付宝 WAP）：
+  - `app_channel_configs` 主键 `(app_id, provider)`；`PUT/DELETE /v1/admin/apps/{appID}/channels/{provider}` 仅 Admin Token，支持 `wechat` 与 `alipay`；禁用 app（`app_disabled`）不可配置；重复 PUT 替换/轮换凭据，DELETE 幂等。微信 body：`app_id`/`mch_id`/`serial_no`/`api_v3_key`/`private_key_pem`/`platform_public_key_pem`；支付宝 body：`app_id`/`private_key_pem`/`public_key_pem`（支付宝公钥）。
+  - 渠道 provider 按 `(appID, provider)` 动态构造：`mock` 用全局实例；`wechat`/`alipay` 无配置/配置损坏 → `ErrProviderUnavailable`（新订单在落库前 503，不创建订单；退款失败并 503）。`provider` 白名单为 `mock`、`wechat`、`alipay`。
   - 微信 H5 下单使用 APIv3 商户 RSA 签名；`out_trade_no` 使用支付中心订单 ID（`pay_...`），退款 `out_refund_no` 使用退款 ID（`rf_...`）；`notify_url` 由 `PUBLIC_BASE_URL` 派生到 `/v1/callbacks/wechat/{appID}/payment|refund`；生产 `PUBLIC_BASE_URL` 必须 https；`WECHAT_API_BASE` 仅用于切换测试/正式上游。
   - 回调为公开端点：必须验证 `Wechatpay-Timestamp`/`Wechatpay-Nonce`/`Wechatpay-Signature` 对 `timestamp+"\n"+nonce+"\n"+raw_body+"\n"` 的平台 RSA-SHA256 签名，并按 `AEAD_AES_256_GCM` 用 APIv3 key 解密 resource；随后校验 appid/mchid、订单归属/渠道、金额、transaction_id/refund_id；不通过不得改变状态（应答 400 FAIL，缺渠道 503 FAIL，成功 200 `{"code":"SUCCESS"}`）。日志不得记录原始回调报文/签名/密钥。
   - 退款通知：`out_refund_no` 按 app 内退款 ID 查找；SUCCESS 幂等 `CompleteRefund` 且已结算 provider_refund_no 必须一致；CLOSED/ABNORMAL `FailRefund`；PROCESSING 应答成功但不改状态。
-  - 已知待补：回调原文审计落库、时间窗校验、平台证书自动轮换、真实商户沙箱/实盘联调、支付宝适配器与渠道对账。
+  - 支付宝 WAP：商户私钥 RSA2 签名构造 `alipay.trade.wap.pay` 收银台 URL（下单不发网关请求）；`out_trade_no=订单 ID`、`total_amount` 用 `fenToYuan` 元字符串、`notify_url` 由 `PUBLIC_BASE_URL` 派生 `/v1/callbacks/alipay/{appID}/notify`、`time_expire` 转东八区；`ALIPAY_GATEWAY` 仅用于测试/正式网关切换。
+  - 支付宝退款：表单 POST `alipay.trade.refund`（`out_request_no=退款 ID`、`refund_amount` 元）；`alipay_trade_refund_response.code=10000` → success（`fund_change=N` 幂等成功），其他 code/非 2xx/网络/解析错误 → 退款 failed 且返回 502 `provider_error`；当前同步退款响应未验证支付宝签名，依赖 HTTPS 与可信 `ALIPAY_GATEWAY`，列待补。
+  - 支付宝异步通知为公开端点 `POST /v1/callbacks/alipay/{appID}/notify`（form-urlencoded，最多 1MiB）：用支付宝公钥 RSA2 验签（排除 `sign`/`sign_type`、空值，key ASCII 升序），校验 `app_id`；含 `refund_fee` 或 `out_biz_no` 时走退款分支（`out_biz_no` 缺省回退 `out_request_no`=退款 ID，`refund_fee` 精确转分核对，`trade_no` 非空并幂等 `CompleteRefund`，`trade_no`/已结算需一致）；支付分支校验 `trade_status=TRADE_SUCCESS|TRADE_FINISHED`、`trade_no` 非空、订单归属/渠道、`total_amount` 用 `ParseYuanToFen` 精确核对后幂等 `MarkOrderPaid`（已支付 `trade_no` 需一致）。成功 HTTP 200 纯文本 `success`；校验/状态失败 400 `failure`，缺渠道 503 `failure`；失败不得改状态，日志不记原始表单/签名/密钥。
+  - 已知待补：支付宝同步退款响应验签、未落库回调原文审计、时间窗校验、微信平台证书自动轮换、真实商户沙箱/实盘联调、退款查询/重试补偿与渠道对账。
 - 提交前检查：`gofmt -l .`（无输出）、`go vet ./...`、`go test ./...`；数据库测试需 `TEST_DATABASE_URL`（未设置时自动跳过，CI 提供 Postgres 18.4）。
 - 提交走 PR；新功能必须带测试；新增渠道以 `internal/provider` 接口实现并补契约/安全测试。

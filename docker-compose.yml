@@ -34,6 +34,7 @@ services:
       WEBHOOK_POLL_INTERVAL_SECONDS: ${WEBHOOK_POLL_INTERVAL_SECONDS:-5}
       WEBHOOK_DELIVERY_TIMEOUT_SECONDS: ${WEBHOOK_DELIVERY_TIMEOUT_SECONDS:-10}
       WECHAT_API_BASE: ${WECHAT_API_BASE:-https://api.mch.weixin.qq.com}
+      ALIPAY_GATEWAY: ${ALIPAY_GATEWAY:-https://openapi.alipay.com/gateway.do}
     ports:
       - "8080:8080"
 volumes:

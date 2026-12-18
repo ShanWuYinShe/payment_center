@@ -291,7 +291,7 @@ func TestWechatChannelConfigOrdersRefundsAndCallbacks(t *testing.T) {
 	expectError(t, status, body, http.StatusUnauthorized, "unauthorized")
 	status, body = env.do(t, "PUT", "/v1/admin/apps/missing_app/channels/wechat", adminHeaders(), channelCfg)
 	expectError(t, status, body, http.StatusNotFound, "app_not_found")
-	status, body = env.do(t, "PUT", "/v1/admin/apps/"+appID+"/channels/alipay", adminHeaders(), channelCfg)
+	status, body = env.do(t, "PUT", "/v1/admin/apps/"+appID+"/channels/paypal", adminHeaders(), channelCfg)
 	expectError(t, status, body, http.StatusBadRequest, "invalid_provider")
 	badCfg := map[string]any{
 		"app_id": wxAppID, "mch_id": wxMchID, "serial_no": wxSerial, "api_v3_key": apiV3Key,
@@ -525,7 +525,7 @@ func TestWechatChannelConfigOrdersRefundsAndCallbacks(t *testing.T) {
 	}
 	status, body = env.do(t, "DELETE", "/v1/admin/apps/missing_app/channels/wechat", adminHeaders(), nil)
 	expectError(t, status, body, http.StatusNotFound, "app_not_found")
-	status, body = env.do(t, "DELETE", "/v1/admin/apps/"+appID+"/channels/alipay", adminHeaders(), nil)
+	status, body = env.do(t, "DELETE", "/v1/admin/apps/"+appID+"/channels/paypal", adminHeaders(), nil)
 	expectError(t, status, body, http.StatusBadRequest, "invalid_provider")
 	status, body = env.do(t, "GET", "/v1/admin/apps/"+appID+"/channels", adminHeaders(), nil)
 	if status != http.StatusOK {

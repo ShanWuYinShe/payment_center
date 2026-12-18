@@ -17,6 +17,7 @@ const (
 
 	ProviderMock   = "mock"
 	ProviderWechat = "wechat"
+	ProviderAlipay = "alipay"
 	CurrencyCNY    = "CNY"
 
 	AppStatusActive   = "active"

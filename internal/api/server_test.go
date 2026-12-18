@@ -319,7 +319,7 @@ func TestAPIEndToEnd(t *testing.T) {
 	}{
 		{"zero amount", func(m map[string]any) { m["amount_fen"] = 0 }, "invalid_amount"},
 		{"too large amount", func(m map[string]any) { m["amount_fen"] = 100000001 }, "invalid_amount"},
-		{"unknown provider", func(m map[string]any) { m["provider"] = "alipay" }, "invalid_provider"},
+		{"unknown provider", func(m map[string]any) { m["provider"] = "paypal" }, "invalid_provider"},
 		{"non CNY currency", func(m map[string]any) { m["currency"] = "USD" }, "invalid_currency"},
 		{"bad out_trade_no", func(m map[string]any) { m["out_trade_no"] = "bad/no" }, "invalid_request"},
 		{"too short expires", func(m map[string]any) { m["expires_in_seconds"] = 30 }, "invalid_request"},

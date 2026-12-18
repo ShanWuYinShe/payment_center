@@ -4,7 +4,7 @@
 
 跨项目多租户支付中心（Go + PostgreSQL）。面向多个业务项目复用支付能力：统一支付订单、退款、渠道适配、异步事件（outbox + 签名 Webhook）、对账。
 
-> **当前状态：MVP。已实现微信支付 H5 渠道适配器（下单、退款、支付/退款回调验签）并仅用 mock 上游与测试 RSA 密钥验证，尚未用真实商户号做实盘联调；支付宝尚未接入。`mock` 渠道与公开 Mock 支付端点仅用于本地与 CI 联调；真实微信渠道需管理员配置商户凭据后才启用，未部署上线。**
+> **当前状态：MVP。已实现微信支付 H5 与支付宝手机网站支付（WAP）渠道适配器（下单、退款、支付/退款通知验签），但仅用 mock 上游与测试 RSA 密钥验证，尚未用真实商户号做实盘联调。`mock` 渠道与公开 Mock 支付端点仅用于本地与 CI 联调；真实渠道需管理员配置商户凭据后才启用，未部署上线。**
 
 ## 目标与边界
 
@@ -14,8 +14,8 @@
 - 支付订单创建、幂等、过期关闭、支付确认状态机；
 - 退款申请、幂等、防超退/重复结算状态机；
 - 每 app Webhook 配置；与状态迁移同事务写入 outbox 的签名事件投递（重试/死信）；
-- 已实现：微信支付 H5 渠道适配器（每 app 加密商户配置、下单/退款、支付/退款回调验签与异步结算，待真实商户号实盘联调）；
-- 后续：支付宝渠道适配器、真实商户实盘联调、平台证书自动轮换、渠道对账、管理后台与运维能力。
+- 已实现：微信支付 H5 与支付宝 WAP 渠道适配器（每 app 加密商户配置、下单 URL、退款、支付/退款通知验签与幂等结算，待真实商户号实盘联调）；
+- 后续：真实商户实盘联调、支付宝同步响应验签、微信平台证书自动轮换、渠道对账、管理后台与运维能力。
 
 支付中心不负责：业务项目的用户登录、余额钱包、会员/权益、积分/优惠券、LLM 计费等业务账。业务项目通过支付中心 API 创建订单，并在收到签名 Webhook（按 `event_id` 幂等）或主动查询后更新自己的业务账。
 
@@ -37,7 +37,8 @@
 | Webhook worker：HMAC-SHA256 签名、至少一次投递、失败退避重试、达到上限置 `dead` | 已实现 |
 | Outbox 管理 API：事件过滤/游标分页查询；仅 `dead` 事件可人工重放（保留 `event_id`/payload，记录 `replay_count`/`last_replayed_at`） | 已实现 |
 | 微信支付 H5 渠道：每 app 加密商户配置（Admin API）、H5 下单/退款、支付/退款回调验签与异步结算 | 已实现；仅 mock 上游/测试密钥验证，未用真实商户号联调 |
-| 支付宝渠道、真实商户号实盘联调、平台证书自动轮换、渠道对账、异步退款查询/重试 | 未实现（路线图） |
+| 支付宝 WAP 渠道：每 app 加密商户配置、收银台 URL 签名、同步退款、支付/退款通知验签与幂等结算 | 已实现；仅 mock 网关/测试密钥验证，未用真实商户号联调 |
+| 真实商户号实盘联调、支付宝退款响应验签、平台证书自动轮换、渠道对账、退款查询/重试 | 未实现（路线图） |
 | 管理后台、API Key 轮换编排/过期策略、限流/指标/Tracing、SDK | 未实现（路线图） |
 
 ## 目录结构
@@ -46,10 +47,10 @@
 cmd/paymentd/           HTTP 服务入口、后台 Webhook worker 启停
 internal/config/        环境变量配置与校验
 internal/domain/        领域模型、状态/事件常量与错误
-internal/provider/      渠道接口、Mock 渠道与微信 H5 适配器（含回调验签/解密）
+internal/provider/      渠道接口、Mock 渠道、微信 H5 与支付宝 WAP 适配器（含签名/回调验签）
 internal/store/         PostgreSQL 持久层、迁移 SQL（含 outbox/app_webhooks/app_channel_configs）、并发测试
-internal/service/       业务编排、幂等/校验、API Key 鉴权、Webhook/渠道加密配置、签名投递 worker、微信回调处理
-internal/api/           HTTP 路由、鉴权中间件、错误映射、渠道回调端点、端到端/Webhook/微信集成测试
+internal/service/       业务编排、幂等/校验、API Key 鉴权、Webhook/渠道加密配置、签名投递 worker、微信/支付宝回调处理
+internal/api/           HTTP 路由、鉴权中间件、错误映射、渠道回调端点、端到端/Webhook/微信/支付宝集成测试
 ```
 
 ## 快速开始
@@ -89,6 +90,7 @@ curl -sS http://127.0.0.1:8080/healthz
 | `WEBHOOK_POLL_INTERVAL_SECONDS` | `5` | worker 轮询到期 outbox 的间隔（1–300 秒） |
 | `WEBHOOK_DELIVERY_TIMEOUT_SECONDS` | `10` | 单次 Webhook HTTP 投递超时（1–60 秒） |
 | `WECHAT_API_BASE` | `https://api.mch.weixin.qq.com` | 微信支付 API 基址；测试/沙箱可覆盖，生产使用默认正式地址 |
+| `ALIPAY_GATEWAY` | `https://openapi.alipay.com/gateway.do` | 支付宝开放平台网关；测试/沙箱可覆盖，生产使用默认正式网关 |
 
 ## API 速览
 
@@ -132,6 +134,13 @@ curl -sS http://127.0.0.1:8080/v1/admin/apps/persona_ar/channels -H "X-Admin-Tok
 curl -sS -X DELETE http://127.0.0.1:8080/v1/admin/apps/persona_ar/channels/wechat \
   -H "X-Admin-Token: $ADMIN_TOKEN"
 
+# 配置/替换支付宝渠道商户凭据（app_id 为支付宝应用 ID，public_key_pem 为支付宝公钥）
+curl -sS -X PUT http://127.0.0.1:8080/v1/admin/apps/persona_ar/channels/alipay \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"app_id":"2021...","private_key_pem":"<PEM>","public_key_pem":"<PEM>"}'
+curl -sS -X DELETE http://127.0.0.1:8080/v1/admin/apps/persona_ar/channels/alipay \
+  -H "X-Admin-Token: $ADMIN_TOKEN"
+
 # 设置/替换 Webhook URL 并轮换签名 secret（secret 明文只在本次响应出现一次，以 whsec_ 开头）
 curl -sS -X PUT http://127.0.0.1:8080/v1/admin/apps/persona_ar/webhook \
   -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
@@ -156,7 +165,7 @@ curl -sS -X POST "http://127.0.0.1:8080/v1/admin/outbox-events/$EVENT_ID/replay"
 
 租户与凭据：`GET /v1/admin/apps` 返回 `{"apps":[...]}`（按 app_id 升序）；`GET /v1/admin/apps/{appID}` 返回单个 app；`PATCH .../{appID}` 仅接受 `{"status":"active"|"disabled"}`（幂等，其他值 400 `invalid_request`）。`GET .../keys` 返回 `{"keys":[...]}`，仅含 `key_id`/`app_id`/`created_at`/`revoked_at`，不返回 secret 哈希或明文；`POST .../keys/{keyID}/revoke` 幂等并保留首次 `revoked_at`，跨 app 或不存在按 404 `key_not_found` / `app_not_found`。禁用 app 后其所有 API Key 认证立即 401，且不可签发新 key 或配置 Webhook（409 `app_disabled`）；重新启用后未吊销 key 恢复可用，已吊销 key 永久无效，需签发新 key。密钥轮换步骤：先签发新 key 并部署到业务方，再吊销旧 key。
 
-渠道配置：`PUT /v1/admin/apps/{appID}/channels/{provider}` 目前仅支持 `wechat`，body 字段为 `app_id`（微信 AppID）、`mch_id`、`serial_no`、`api_v3_key`（必须 32 字节）、`private_key_pem`、`platform_public_key_pem`（PEM 文本或 Base64 DER）。成功返回 `{"app_id":"<支付中心 app>","provider":"wechat","channel_app_id":"...","mch_id":"...","serial_no":"...","enabled":true,"created_at":...,"updated_at":...}`，**不返回任何密钥、PEM 或密文**；`GET .../channels` 返回 `{"channels":[...]}`；`DELETE .../channels/wechat` 幂等 204。重复 `PUT` 替换凭据并轮换密钥；禁用 app 不可配置渠道（409 `app_disabled`）。渠道凭据与 Webhook secret 共用 `WEBHOOK_ENCRYPTION_KEY` 主密钥，请通过密钥管理注入强随机值。
+渠道配置：`PUT /v1/admin/apps/{appID}/channels/{provider}` 支持 `wechat` 与 `alipay`。微信 body 字段为 `app_id`（微信 AppID）、`mch_id`、`serial_no`、`api_v3_key`（必须 32 字节）、`private_key_pem`、`platform_public_key_pem`（PEM 文本或 Base64 DER）；支付宝 body 字段为 `app_id`（支付宝应用 ID）、`private_key_pem`（商户 RSA 私钥）、`public_key_pem`（支付宝公钥）。成功返回非敏感元数据 `{"app_id":"<支付中心 app>","provider":"...","channel_app_id":"...","mch_id":"...","serial_no":"...","enabled":true,"created_at":...,"updated_at":...}`（支付宝无 `mch_id`/`serial_no`），**不返回任何密钥、PEM 或密文**；`GET .../channels` 返回 `{"channels":[...]}`；`DELETE .../channels/{provider}` 幂等 204。重复 `PUT` 替换凭据并轮换密钥；禁用 app 不可配置渠道（409 `app_disabled`）。渠道凭据与 Webhook secret 共用 `WEBHOOK_ENCRYPTION_KEY` 主密钥，请通过密钥管理注入强随机值。
 
 ### 业务 API（`Authorization: Bearer pc_<key_id>.<secret>`）
 
@@ -169,7 +178,7 @@ curl -sS -X POST "http://127.0.0.1:8080/v1/admin/outbox-events/$EVENT_ID/replay"
 | `POST /v1/refunds` | 发起退款（幂等）；首次 201，重放 200 |
 | `GET /v1/refunds/{id}` | 查询退款单 |
 
-`provider` 支持 `mock` 与 `wechat`。使用 `wechat` 前必须通过 Admin API 配置该 app 的微信商户凭据，否则下单/退款返回 503 `provider_unavailable`（下单在落库前即被拒绝）。微信订单的 `pay_url` 为上游返回的 `h5_url`；微信 `out_trade_no` 使用支付中心订单 ID（`pay_...`），退款 `out_refund_no` 使用退款 ID（`rf_...`）；`description` 为空时微信渠道默认商品描述为 `支付订单`；`payer_client_ip` 取请求连接地址（H5 场景字段）。
+`provider` 支持 `mock`、`wechat` 与 `alipay`。使用真实渠道前必须通过 Admin API 配置该 app 的对应商户凭据，否则下单/退款返回 503 `provider_unavailable`（下单在落库前即被拒绝）。微信订单的 `pay_url` 为上游返回的 `h5_url`；支付宝订单的 `pay_url` 为带 RSA2 签名的支付宝 WAP 收银台跳转 URL。微信 `out_trade_no` 使用支付中心订单 ID（`pay_...`），退款 `out_refund_no` 使用退款 ID（`rf_...`）；支付宝 `out_trade_no` 同用订单 ID，`out_request_no` 同用退款 ID。`description` 为空时默认商品描述为 `支付订单`；微信 `payer_client_ip` 取请求连接地址（H5 场景字段）。
 
 ```bash
 # 1) 创建订单
@@ -210,7 +219,7 @@ curl -sS -X POST http://127.0.0.1:8080/v1/refunds \
 | 404 | `order_not_found` / `refund_not_found` / `app_not_found` / `key_not_found` / `webhook_not_found` / `outbox_event_not_found` | 资源不存在，或订单/退款/Key 不属于当前 app |
 | 409 | `app_exists` / `app_disabled` / `key_exists` / `idempotency_conflict` / `order_not_pending` / `order_expired` / `order_not_paid` / `refund_in_progress` / `refund_exceeds_amount` / `refund_not_processing` / `outbox_not_replayable` | 状态冲突或幂等参数冲突 |
 | 502 | `provider_error` | 渠道调用失败（当前 Mock 不会触发） |
-| 503 | `provider_unavailable` / `webhook_unavailable` | 渠道未启用或该 app 未配置/已删除（如 `MOCK_PAY_ENABLED=false`、wechat 无渠道配置）或加密器未配置 |
+| 503 | `provider_unavailable` / `webhook_unavailable` | 渠道未启用或该 app 未配置/已删除（如 `MOCK_PAY_ENABLED=false`、wechat/alipay 无渠道配置）或加密器未配置 |
 
 ## Webhook 事件与签名
 
@@ -311,7 +320,8 @@ if !hmac.Equal([]byte(r.Header.Get("X-Pay-Signature")), []byte(want)) { http.Err
 
 - 业务 API Key 仅在签发响应出现一次；数据库仅保存 `SHA-256(secret)`；日志不记录凭据/请求体。 吊销 API Key 保留首次 `revoked_at` 并立即令认证 401；禁用 app 令其全部 key 立即 401、不可签发新 key/配置 Webhook，重新启用不恢复已吊销 key。
 - Webhook secret 以 AES-256-GCM 加密后存入 `app_webhooks.secret_ciphertext`，明文仅在 `PUT .../webhook` 响应出现一次；加密主密钥来自环境变量 `WEBHOOK_ENCRYPTION_KEY`，不落库、不写日志。
-- 微信渠道商户配置（AppID、商户号、序列号、APIv3 密钥、商户私钥、平台公钥）整包以 AES-256-GCM 加密后存入 `app_channel_configs.config_ciphertext`；Admin API 与列表只返回非敏感元数据，密钥不落日志、不在响应回显。`WEBHOOK_ENCRYPTION_KEY` 是 Webhook 与渠道凭据共用主密钥。
+- 微信/支付宝渠道商户配置（含 APIv3 密钥、商户私钥、平台/支付宝公钥等）整包以 AES-256-GCM 加密后存入 `app_channel_configs.config_ciphertext`；Admin API 与列表只返回非敏感元数据，密钥不落日志、不在响应回显。`WEBHOOK_ENCRYPTION_KEY` 是 Webhook 与渠道凭据共用主密钥。
+- 支付宝商户私钥与网关调用只在服务端；WAP 收银台 URL 含 RSA2 签名但不含私钥；异步通知必须用支付宝公钥验签后再入账/退款，验签失败/金额或归属不符不得变更状态且日志不记原始通知表单。
 - 所有业务查询都带 `app_id` 过滤；跨租户访问订单/退款按不存在（404）处理。
 - Webhook URL 仅接受 `https://`（全局任何域名）或本地回环 `http://localhost` / `http://127.0.0.1` / `http://[::1]`；拒绝 URL userinfo 与 `#` fragment；解析 URL 后拒绝重定向。当前尚未实现出站 IP allowlist / DNS 解析后私网拦截，生产需配合受限出站网络。
 - `MOCK_PAY_ENABLED` 默认关闭；Mock 支付端点在 API 层、Service 层与 provider 层三重检查；**生产严禁开启**。
@@ -350,6 +360,30 @@ if !hmac.Equal([]byte(r.Header.Get("X-Pay-Signature")), []byte(want)) { http.Err
 
 当前限制：尚未落库保存回调原文审计、未校验回调时间窗（依赖验签、状态机幂等与终态不可逆）、平台证书尚未支持自动轮换/多平台证书；`payer_client_ip` 当前取 HTTP 连接 RemoteAddr，部署在反向代理后需增加可信代理/真实 IP 配置（尚未实现）；真实商户实盘前需补足并完成联调。
 
+## 支付宝手机网站支付（WAP，待真实商户号实盘联调）
+
+已实现范围：`alipay.trade.wap.pay` 收银台 URL 构造、`alipay.trade.refund` 同步退款、支付宝异步通知验签（支付与退款共用同一端点）。**仅使用 mock 网关与测试 RSA 密钥验证，尚未使用真实商户号实盘联调**；不包含 APP/PC/小程序支付。
+
+### 下单与退款
+
+- 每 app 的支付宝配置通过 `PUT /v1/admin/apps/{appID}/channels/alipay` 加密保存，字段 `app_id`（支付宝应用 ID）、`private_key_pem`（商户 RSA 私钥）、`public_key_pem`（支付宝公钥）；`DELETE .../channels/alipay` 后该 app 的新支付宝订单/退款返回 503 `provider_unavailable`（新订单不落库），回调返回 503 `failure`。
+- `ALIPAY_GATEWAY` 默认 `https://openapi.alipay.com/gateway.do`，可指向测试/沙箱网关；生产不要改到不可信地址。`notify_url` 由 `PUBLIC_BASE_URL` 派生为 `{PUBLIC_BASE_URL}/v1/callbacks/alipay/{appID}/notify`，生产 `PUBLIC_BASE_URL` 必须为 https。
+- 下单（`provider=alipay`）不调用支付宝网关，而是返回跳转 URL：`{ALIPAY_GATEWAY}?` 公共参数 `app_id`、`method=alipay.trade.wap.pay`、`charset=utf-8`、`sign_type=RSA2`、`timestamp`（东八区 `2006-01-02 15:04:05`）、`version=1.0`、`notify_url`、`biz_content`、`sign`。`biz_content` 含 `out_trade_no=支付中心订单 ID（pay_...）`、`total_amount`（分转元、两位小数字符串）、`subject=description`（空则 `支付订单`）、`product_code=QUICK_WAP_WAY`、`time_expire`（订单过期时间转东八区）。签名：非空参数按 ASCII 升序、`k=v` 以 `&` 连接（仅排除 `sign`），商户私钥 RSA-SHA256（PKCS#1 v1.5）签名后 Base64。支付宝返回的 URL 原样保存为订单 `pay_url`。
+- 退款通过 `POST` 表单调用网关：公共参数 `method=alipay.trade.refund` 等 + `biz_content`（`out_trade_no=订单 ID`、`refund_amount` 元字符串、`out_request_no=退款 ID（rf_...）`、`refund_reason`（空则 `退款`））。响应 `alipay_trade_refund_response.code=10000` → 本地退款立即 `success`，`provider_refund_no=trade_no`（`fund_change=N` 视为同请求幂等已退，仍成功）；其他 `code` 或非 2xx → 退款 `failed`（`failure_reason` 含 `code`/`sub_msg` 或 HTTP 状态摘要），API 返回 502 `provider_error`；网络/解析错误同样失败并返回 502。**同步退款响应尚未验证支付宝签名（当前依赖 HTTPS 与可信 `ALIPAY_GATEWAY`），列待补项。**
+
+### 异步通知与验签
+
+公开端点：`POST /v1/callbacks/alipay/{appID}/notify`，`application/x-www-form-urlencoded`，请求体大小上限 1MiB（不需要业务 API Key）。
+
+1. 按 `appID` 取该 app 的支付宝配置，构造适配器；未配置/不可解密 → HTTP 503，纯文本 `failure`。
+2. 验签：取表单中非空参数，按参数名 ASCII 升序、`k=v` 以 `&` 连接（排除 `sign` 与 `sign_type`），用支付宝公钥（`public_key_pem`）对 RSA-SHA256 签名验签；缺 `sign`/编码错误/签名不符均拒绝。
+3. 校验表单 `app_id` 等于本渠道配置的支付宝应用 ID，否则拒绝（400 `failure`）。
+4. 退款分支：表单含 `refund_fee` 或 `out_biz_no` 时走退款通知：用 `out_biz_no`（缺省回退 `out_request_no`）作为退款 ID 在本 app 内查退款；`out_trade_no` 若提供必须等于原订单 ID；原订单必须为 `provider=alipay`；`refund_fee` 精确解析为分后必须等于退款金额；`trade_no` 非空并作为 `provider_refund_no` 幂等调用 `CompleteRefund`（已结算需一致）；重复通知不重复计入 `refunded_fen`。
+5. 支付分支：`trade_status` 必须为 `TRADE_SUCCESS` 或 `TRADE_FINISHED`；`trade_no` 非空；按 `out_trade_no`（支付中心订单 ID）取订单，校验 `order.app_id` 归属、`order.provider=alipay`、`total_amount` 精确解析为分等于 `order.amount_fen`；调用 `MarkOrderPaid` 幂等置 paid（已支付订单 `trade_no` 不一致则拒绝）。
+6. 应答：成功 HTTP 200 纯文本 `success`；验签/字段/归属/金额/状态校验失败 HTTP 400 纯文本 `failure`（支付宝会重试）；渠道未配置 503 `failure`。失败不得改变订单/退款状态；日志不记录原始表单、签名或密钥。
+
+当前限制：仅 mock 网关 + 测试 RSA 密钥验证、未实盘联调；同步退款响应未验签；未落库回调原文审计、未校验通知时间窗；无退款查询/重试补偿与对账；不支持 APP/PC/小程序支付。
+
 ## 数据模型
 
 - `apps(app_id PK, name, status, created_at)`
@@ -380,11 +414,12 @@ CI（`.github/workflows/ci.yml`）在 Postgres 18.4 service 上执行 gofmt、go
 - Webhook：配置鉴权/URL 策略/未知 app；secret 加密存储且不出现在密文；加密/解密往返与篡改/错密钥拒绝；`payment.succeeded`、`order.closed`（手动与过期）、`refund.succeeded`、`refund.failed` 事件内容与 HMAC 签名校验；重复支付/重复关闭不发额外事件；首次 500 后重试成功使用相同 `event_id` 与请求体且 `attempts=2`；持续 500 达上限置 `dead` 后不再投递；secret 轮换、删除端点后不再入队事件。
 - Outbox 管理：列表/过滤（status、event_type、aggregate_id、app_id 空结果 `events:[]`）/limit+before_id 游标分页、无 Admin Token 401；非法过滤/分页参数 400；未知/非法 eventID、已 delivered 事件重放 404/400/409；并发重放 5 个请求仅 1 个 200、其余 409；重放后 `status=pending, attempts=0, replay_count=1, last_replayed_at` 非空、payload/event_id 保持不变；worker 按当前端点 secret 重新签名投递后 `status=delivered, attempts=1`，再次重放被拒且不再投递。
 - 微信渠道（mock 上游 + 测试 RSA 密钥）：provider 单测覆盖 H5 下单/退款的 APIv3 Authorization 五段签名、商户 RSA 签名验证、请求字段（appid/mchid/out_trade_no/time_expire/amount/scene_info/notify_url/refund 金额与 out_refund_no）、回调 RSA 验签 + AES-256-GCM 解密、错误签名/篡改/错误 appid/mchid；API 集成覆盖渠道配置鉴权/未知 app/非法 provider/非法 PEM 400 且不回显密钥、响应与 DB 密文无 secret、下单前未配置 503 不落单、配置后微信订单 pay_url=h5_url、HTTP Auth 签名验证、幂等重放不重复调上游、支付回调成功/重复幂等/篡改/缺头/金额不符/商户不符拒绝、未知 app 回调 503、退款 PROCESSING→异步 SUCCESS 幂等结算/CLOSED 失败不改 refunded_fen、删除渠道幂等 204 后新订单 503。
+- 支付宝渠道（mock 网关 + 测试 RSA 密钥）：provider 单测覆盖 WAP URL RSA2 签名验证/字段与 `time_expire`/默认 subject、`alipay.trade.refund` 表单签名/字段、`code=10000`（含 `fund_change=N` 幂等成功）/业务失败/HTTP 非 2xx 映射、回调验签/篡改/缺签/错误 app_id、`ParseYuanToFen` 严格解析；API 集成覆盖渠道配置鉴权/未知 app/非法 provider/非法私钥 400 且不回显输入、响应/列表/DB 密文不含 PEM、未配置下单 503 且不落单、WAP pay_url 签名与 biz_content、幂等重放不调上游、支付通知成功/重复幂等/篡改/缺签/app_id 不符/金额不符/未知 app 503/正确后 paid/trade_no 不一致拒绝、同步退款成功与幂等重放、同步退款业务失败 502 且退款 failed/refunded_fen 不变、异步退款通知幂等结算、删除渠道幂等 204 后新订单 503。
 
 ## 路线图
 
-1. **真实渠道与多商户**：微信支付 H5 渠道适配器与每 app 加密会话配置已实现（待真实商户号实盘联调）；接下来：支付宝渠道适配器、真实商户实盘联调、平台证书自动轮换与更细的商户/应用配置校验。
-2. **异步退款与对账**：微信退款回调已支持 `PROCESSING → success/failed`；接下来：渠道退款查询/重试补偿、下载渠道账单与订单/退款对账、差异告警。
+1. **真实渠道与多商户**：微信支付 H5 与支付宝 WAP 渠道适配器、每 app 加密渠道配置已实现（待真实商户号实盘联调）；接下来：支付宝同步响应验签、真实商户沙箱/实盘联调、微信平台证书自动轮换与更细的商户/应用配置校验。
+2. **异步退款与对账**：微信退款回调 `PROCESSING → success/failed` 与支付宝同步退款/退款通知已支持；接下来：支付宝退款失败/查询补偿、渠道退款查询/重试、下载渠道账单与订单/退款对账、差异告警。
 3. **管理与运维**：订单/退款补查、管理后台、操作审计、API Key 轮换编排与过期策略；Prometheus 指标、限流、请求追踪。
 4. **安全加固**：Webhook 出站 IP allowlist/私网拦截、主密钥轮换与重加密迁移、密钥管理集成、备份与恢复演练。
 5. **SDK 与集成**：Go 客户端、OpenAPI、Webhook 验签辅助库；persona_ar 消费签名事件按 `event_id` 幂等更新业务账。
