@@ -348,7 +348,7 @@ if !hmac.Equal([]byte(r.Header.Get("X-Pay-Signature")), []byte(want)) { http.Err
    - 退款：`out_refund_no` 是该 app 的退款 ID、`out_trade_no` 等于原订单 ID、原订单/provider 归属一致、`amount.total`/`amount.refund` 分别等于订单金额/退款金额。`SUCCESS` 要求 `refund_id` 非空并调用 `CompleteRefund`（重复通知幂等；已结算的 `provider_refund_no` 必须一致）；`CLOSED`/`ABNORMAL` 调用 `FailRefund`；`PROCESSING` 等中间状态直接应答成功待后续通知，不改变本地状态。
 5. 应答：成功 HTTP 200 `{"code":"SUCCESS","message":"成功"}`；校验/状态失败 HTTP 400 `{"code":"FAIL","message":"处理失败"}`（渠道会重试）；渠道配置缺失 503 同 FAIL 体。失败不改变订单/退款状态，日志只记 appID/类型/错误类型，不记原始报文、签名或密钥。
 
-当前限制：尚未落库保存回调原文审计、未校验回调时间窗（依赖验签、状态机幂等与终态不可逆）、平台证书尚未支持自动轮换/多平台证书；真实商户实盘前需补足并完成联调。
+当前限制：尚未落库保存回调原文审计、未校验回调时间窗（依赖验签、状态机幂等与终态不可逆）、平台证书尚未支持自动轮换/多平台证书；`payer_client_ip` 当前取 HTTP 连接 RemoteAddr，部署在反向代理后需增加可信代理/真实 IP 配置（尚未实现）；真实商户实盘前需补足并完成联调。
 
 ## 数据模型
 
