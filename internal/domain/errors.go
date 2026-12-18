@@ -27,4 +27,6 @@ var (
 	ErrIdempotencyConflict = errors.New("idempotency conflict")
 	ErrWebhookUnavailable  = errors.New("webhook unavailable")
 	ErrWebhookNotFound     = errors.New("webhook endpoint not found")
+	ErrOutboxEventNotFound = errors.New("outbox event not found")
+	ErrOutboxNotReplayable = errors.New("outbox event not replayable")
 )

@@ -116,3 +116,21 @@ type OutboxEventEnvelope struct {
 	AppID      string         `json:"app_id"`
 	Data       map[string]any `json:"data"`
 }
+
+// OutboxEventRecord 是 outbox 管理查询/重放返回的完整事件记录（不含任何 secret）。
+type OutboxEventRecord struct {
+	ID             int64           `json:"id"`
+	EventID        string          `json:"event_id"`
+	AppID          string          `json:"app_id"`
+	EventType      string          `json:"event_type"`
+	AggregateID    string          `json:"aggregate_id"`
+	Payload        json.RawMessage `json:"payload"`
+	Status         string          `json:"status"`
+	Attempts       int             `json:"attempts"`
+	NextAttemptAt  time.Time       `json:"next_attempt_at"`
+	LastError      string          `json:"last_error"`
+	CreatedAt      time.Time       `json:"created_at"`
+	DeliveredAt    *time.Time      `json:"delivered_at"`
+	ReplayCount    int             `json:"replay_count"`
+	LastReplayedAt *time.Time      `json:"last_replayed_at"`
+}
