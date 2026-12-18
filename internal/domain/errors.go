@@ -31,4 +31,8 @@ var (
 	ErrOutboxNotReplayable = errors.New("outbox event not replayable")
 	ErrAppDisabled         = errors.New("app is disabled")
 	ErrKeyNotFound         = errors.New("api key not found")
+	ErrChannelNotFound     = errors.New("channel config not found")
+	ErrNotifyValidation    = errors.New("notification validation failed")
+	ErrMerchantMismatch    = errors.New("merchant mismatch")
+	ErrAmountMismatch      = errors.New("amount mismatch")
 )

@@ -23,6 +23,7 @@ type Config struct {
 	WebhookMaxAttempts     int
 	WebhookPollInterval    time.Duration
 	WebhookDeliveryTimeout time.Duration
+	WechatAPIBase          string
 }
 
 const (
@@ -112,6 +113,13 @@ func Load() (*Config, error) {
 	if webhookTimeout < minWebhookTimeoutSeconds || webhookTimeout > maxWebhookTimeoutSeconds {
 		return nil, fmt.Errorf("WEBHOOK_DELIVERY_TIMEOUT_SECONDS must be between %d and %d", minWebhookTimeoutSeconds, maxWebhookTimeoutSeconds)
 	}
+	wechatAPIBase := strings.TrimRight(strings.TrimSpace(os.Getenv("WECHAT_API_BASE")), "/")
+	if wechatAPIBase == "" {
+		wechatAPIBase = "https://api.mch.weixin.qq.com"
+	}
+	if !strings.HasPrefix(wechatAPIBase, "https://") && !strings.HasPrefix(wechatAPIBase, "http://") {
+		return nil, fmt.Errorf("WECHAT_API_BASE must start with http:// or https://")
+	}
 	return &Config{
 		HTTPAddr:               addr,
 		DatabaseURL:            db,
@@ -125,6 +133,7 @@ func Load() (*Config, error) {
 		WebhookMaxAttempts:     int(webhookAttempts),
 		WebhookPollInterval:    time.Duration(webhookPoll) * time.Second,
 		WebhookDeliveryTimeout: time.Duration(webhookTimeout) * time.Second,
+		WechatAPIBase:          wechatAPIBase,
 	}, nil
 }
 

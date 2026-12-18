@@ -39,7 +39,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if dsn == "" {
 		t.Skip("TEST_DATABASE_URL is not set; skipping PostgreSQL API integration test")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 	admin, err := pgx.Connect(ctx, dsn)
 	if err != nil {

@@ -1,6 +1,9 @@
 package provider
 
-import "context"
+import (
+	"context"
+	"time"
+)
 
 // ChargeRequest 是向渠道发起支付的请求（支付中心已落单/预分配订单号后调用）。
 type ChargeRequest struct {
@@ -9,6 +12,8 @@ type ChargeRequest struct {
 	AmountFen   int64
 	Currency    string
 	Description string
+	ExpiresAt   time.Time
+	PayerIP     string
 }
 
 // ChargeResult 是渠道下单结果；PayURL 给终端用户打开/调用完成支付。
@@ -23,6 +28,7 @@ type RefundRequest struct {
 	AppID           string
 	ProviderTradeNo string
 	AmountFen       int64
+	OrderAmountFen  int64
 	Reason          string
 }
 
@@ -33,8 +39,8 @@ type RefundResult struct {
 	FailureReason    string
 }
 
-// Provider 是支付渠道适配器契约。真实渠道（微信/支付宝等）的异步回调接收、验签与
-// 商户配置属于后续迭代；当前只实现本地/测试用 mock 渠道。
+// Provider 是支付渠道适配器契约。真实渠道异步回调的验签方法由具体适配器提供，
+// 由 service 统一校验商户/金额/归属并推进订单/退款状态机；mock 仅用于本地与测试。
 type Provider interface {
 	Name() string
 	CreatePayment(ctx context.Context, req ChargeRequest) (*ChargeResult, error)

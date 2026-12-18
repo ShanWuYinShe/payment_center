@@ -49,6 +49,10 @@ type Options struct {
 	WebhookDeliveryTimeout time.Duration
 	// WebhookBackoff 根据新的尝试序号（从 1 开始）返回重试延迟；为 nil 时使用默认退避表。
 	WebhookBackoff func(attempt int) time.Duration
+	// PublicBaseURL 用于生成渠道异步通知地址（微信回调 /v1/callbacks/wechat/{appID}/...）；生产应为 https。
+	PublicBaseURL string
+	// WechatAPIBase 是微信支付 API 基址；为空默认 https://api.mch.weixin.qq.com。
+	WechatAPIBase string
 }
 
 // Service 编排支付订单/退款状态机与渠道调用。
@@ -65,6 +69,8 @@ type Service struct {
 	webhookLease       time.Duration
 	webhookBackoff     func(attempt int) time.Duration
 	webhookClient      *http.Client
+	publicBaseURL      string
+	wechatAPIBase      string
 }
 
 // New 创建 Service；providers 按 Name 注册。
@@ -90,6 +96,12 @@ func New(st *store.Store, providers []provider.Provider, opts Options) *Service 
 	if opts.WebhookBackoff == nil {
 		opts.WebhookBackoff = defaultWebhookBackoff
 	}
+	if strings.TrimSpace(opts.PublicBaseURL) == "" {
+		opts.PublicBaseURL = "http://127.0.0.1:8080"
+	}
+	if strings.TrimSpace(opts.WechatAPIBase) == "" {
+		opts.WechatAPIBase = "https://api.mch.weixin.qq.com"
+	}
 	client := &http.Client{
 		Timeout: opts.WebhookDeliveryTimeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
@@ -102,6 +114,8 @@ func New(st *store.Store, providers []provider.Provider, opts Options) *Service 
 		defaultTTL: opts.DefaultTTL, mockPayEnabled: opts.MockPayEnabled, now: time.Now,
 		webhookCipher: opts.WebhookCipher, webhookMaxAttempts: opts.WebhookMaxAttempts,
 		webhookLease: opts.WebhookLease, webhookBackoff: opts.WebhookBackoff, webhookClient: client,
+		publicBaseURL: strings.TrimRight(strings.TrimSpace(opts.PublicBaseURL), "/"),
+		wechatAPIBase: strings.TrimRight(strings.TrimSpace(opts.WechatAPIBase), "/"),
 	}
 	for _, p := range providers {
 		if p != nil {
@@ -161,6 +175,8 @@ type CreateOrderInput struct {
 	Description      string
 	ExpiresInSeconds int
 	Metadata         json.RawMessage
+	// PayerIP 由 HTTP 层从请求连接取得（不作为 JSON 字段信任客户端）；供微信 H5 下单 scene_info 使用。
+	PayerIP string
 }
 
 func normalizeRefNo(field, value string) (string, error) {
@@ -188,7 +204,7 @@ func (s *Service) validateOrderInput(req CreateOrderInput) (CreateOrderInput, st
 	if prov == "" {
 		return req, "", 0, nil, fmt.Errorf("%w: provider is required", domain.ErrInvalidProvider)
 	}
-	if _, ok := s.providers[prov]; !ok {
+	if !s.supportsProvider(prov) {
 		return req, "", 0, nil, fmt.Errorf("%w: provider %q is not supported", domain.ErrInvalidProvider, prov)
 	}
 	if req.AmountFen < s.minAmountFen || req.AmountFen > s.maxAmountFen {
@@ -230,6 +246,7 @@ func (s *Service) validateOrderInput(req CreateOrderInput) (CreateOrderInput, st
 	return CreateOrderInput{
 		OutTradeNo: outNo, AccountRef: accountRef, Provider: prov, AmountFen: req.AmountFen,
 		Currency: currency, Description: desc, ExpiresInSeconds: req.ExpiresInSeconds, Metadata: meta,
+		PayerIP: strings.TrimSpace(req.PayerIP),
 	}, prov, ttl, meta, nil
 }
 
@@ -256,6 +273,10 @@ func (s *Service) CreateOrder(ctx context.Context, appID string, req CreateOrder
 	if !errors.Is(err, domain.ErrOrderNotFound) {
 		return nil, false, err
 	}
+	p, err := s.providerForApp(ctx, appID, prov)
+	if err != nil {
+		return nil, false, err
+	}
 	now := s.now()
 	o := &domain.Order{
 		ID: "pay_" + randomHex(12), AppID: appID, OutTradeNo: clean.OutTradeNo, AccountRef: clean.AccountRef,
@@ -276,9 +297,9 @@ func (s *Service) CreateOrder(ctx context.Context, appID string, req CreateOrder
 		}
 		return existing, false, nil
 	}
-	p := s.providers[prov]
 	res, err := p.CreatePayment(ctx, provider.ChargeRequest{
 		OrderID: o.ID, AppID: appID, AmountFen: o.AmountFen, Currency: o.Currency, Description: o.Description,
+		ExpiresAt: o.ExpiresAt, PayerIP: clean.PayerIP,
 	})
 	if err != nil {
 		_ = s.store.MarkOrderFailed(ctx, o.ID)
@@ -365,14 +386,14 @@ func (s *Service) CreateRefund(ctx context.Context, appID string, req CreateRefu
 	if !created {
 		return refund, false, nil
 	}
-	p := s.providers[order.Provider]
-	if p == nil {
-		_, _ = s.store.FailRefund(ctx, appID, refund.ID, "provider not configured")
-		return nil, true, fmt.Errorf("%w: provider %q not configured", domain.ErrInvalidProvider, order.Provider)
+	p, err := s.providerForApp(ctx, appID, order.Provider)
+	if err != nil {
+		_, _ = s.store.FailRefund(ctx, appID, refund.ID, "provider unavailable")
+		return nil, true, err
 	}
 	res, err := p.Refund(ctx, provider.RefundRequest{
 		OrderID: order.ID, RefundID: refund.ID, AppID: appID, ProviderTradeNo: order.ProviderTradeNo,
-		AmountFen: refund.AmountFen, Reason: refund.Reason,
+		AmountFen: refund.AmountFen, OrderAmountFen: order.AmountFen, Reason: refund.Reason,
 	})
 	if err != nil {
 		reason := err.Error()

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -36,6 +37,11 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux.HandleFunc("POST /v1/admin/apps/{appID}/keys/{keyID}/revoke", s.adminOnly(s.handleRevokeAPIKey))
 	mux.HandleFunc("PUT /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleConfigureWebhook))
 	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleDeleteWebhook))
+	mux.HandleFunc("GET /v1/admin/apps/{appID}/channels", s.adminOnly(s.handleListChannels))
+	mux.HandleFunc("PUT /v1/admin/apps/{appID}/channels/{provider}", s.adminOnly(s.handlePutChannel))
+	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/channels/{provider}", s.adminOnly(s.handleDeleteChannel))
+	mux.HandleFunc("POST /v1/callbacks/wechat/{appID}/payment", s.wechatCallbackHandler("payment"))
+	mux.HandleFunc("POST /v1/callbacks/wechat/{appID}/refund", s.wechatCallbackHandler("refund"))
 	mux.HandleFunc("GET /v1/admin/outbox-events", s.adminOnly(s.handleListOutboxEvents))
 	mux.HandleFunc("POST /v1/admin/outbox-events/{eventID}/replay", s.adminOnly(s.handleReplayOutboxEvent))
 	mux.HandleFunc("POST /v1/payment-orders", s.appAuth(s.handleCreateOrder))
@@ -201,6 +207,83 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
+func (s *Server) handleListChannels(w http.ResponseWriter, r *http.Request) {
+	channels, err := s.svc.ListChannels(r.Context(), r.PathValue("appID"))
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (s *Server) handlePutChannel(w http.ResponseWriter, r *http.Request) {
+	providerName := strings.ToLower(strings.TrimSpace(r.PathValue("provider")))
+	if providerName != domain.ProviderWechat {
+		writeError(w, http.StatusBadRequest, "invalid_provider", "provider is not supported")
+		return
+	}
+	var req service.WechatChannelInput
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return
+	}
+	meta, err := s.svc.ConfigureWechatChannel(r.Context(), r.PathValue("appID"), req)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, meta)
+}
+
+func (s *Server) handleDeleteChannel(w http.ResponseWriter, r *http.Request) {
+	if err := s.svc.RemoveChannel(r.Context(), r.PathValue("appID"), r.PathValue("provider")); err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) wechatCallbackHandler(kind string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		appID := r.PathValue("appID")
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"code": "FAIL", "message": "处理失败"})
+			return
+		}
+		headers := map[string]string{
+			"Wechatpay-Timestamp": r.Header.Get("Wechatpay-Timestamp"),
+			"Wechatpay-Nonce":     r.Header.Get("Wechatpay-Nonce"),
+			"Wechatpay-Signature": r.Header.Get("Wechatpay-Signature"),
+			"Wechatpay-Serial":    r.Header.Get("Wechatpay-Serial"),
+		}
+		if kind == "refund" {
+			err = s.svc.HandleWechatRefundNotify(r.Context(), appID, headers, body)
+		} else {
+			err = s.svc.HandleWechatPaymentNotify(r.Context(), appID, headers, body)
+		}
+		if err != nil {
+			log.Printf("[wechat callback] app=%s kind=%s rejected: %v", appID, kind, err)
+			status := http.StatusBadRequest
+			if errors.Is(err, domain.ErrProviderUnavailable) {
+				status = http.StatusServiceUnavailable
+			}
+			writeJSON(w, status, map[string]string{"code": "FAIL", "message": "处理失败"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"code": "SUCCESS", "message": "成功"})
+	}
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
+	if err == nil {
+		return host
+	}
+	return strings.TrimSpace(r.RemoteAddr)
+}
+
 func (s *Server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := 0
@@ -261,7 +344,7 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request, app *
 	order, created, err := s.svc.CreateOrder(r.Context(), app.ID, service.CreateOrderInput{
 		OutTradeNo: req.OutTradeNo, AccountRef: req.AccountRef, Provider: req.Provider,
 		AmountFen: req.AmountFen, Currency: req.Currency, Description: req.Description,
-		ExpiresInSeconds: req.ExpiresInSeconds, Metadata: req.Metadata,
+		ExpiresInSeconds: req.ExpiresInSeconds, Metadata: req.Metadata, PayerIP: clientIP(r),
 	})
 	if err != nil {
 		s.writeServiceError(w, r, err)
@@ -424,6 +507,14 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		sp = spec{http.StatusConflict, "app_disabled", "app is disabled"}
 	case errors.Is(err, domain.ErrKeyNotFound):
 		sp = spec{http.StatusNotFound, "key_not_found", "api key not found"}
+	case errors.Is(err, domain.ErrChannelNotFound):
+		sp = spec{http.StatusNotFound, "channel_not_found", "channel config not found"}
+	case errors.Is(err, domain.ErrNotifyValidation):
+		sp = spec{http.StatusBadRequest, "notify_validation_failed", "notification validation failed"}
+	case errors.Is(err, domain.ErrMerchantMismatch):
+		sp = spec{http.StatusBadRequest, "merchant_mismatch", "merchant mismatch"}
+	case errors.Is(err, domain.ErrAmountMismatch):
+		sp = spec{http.StatusBadRequest, "amount_mismatch", "amount mismatch"}
 	case errors.Is(err, domain.ErrOrderNotFound):
 		sp = spec{http.StatusNotFound, "order_not_found", "order not found"}
 	case errors.Is(err, domain.ErrOrderNotPending):
