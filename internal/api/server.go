@@ -28,7 +28,12 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("POST /v1/admin/apps", s.adminOnly(s.handleCreateApp))
+	mux.HandleFunc("GET /v1/admin/apps", s.adminOnly(s.handleListApps))
+	mux.HandleFunc("GET /v1/admin/apps/{appID}", s.adminOnly(s.handleGetApp))
+	mux.HandleFunc("PATCH /v1/admin/apps/{appID}", s.adminOnly(s.handleUpdateAppStatus))
 	mux.HandleFunc("POST /v1/admin/apps/{appID}/keys", s.adminOnly(s.handleIssueAPIKey))
+	mux.HandleFunc("GET /v1/admin/apps/{appID}/keys", s.adminOnly(s.handleListAPIKeys))
+	mux.HandleFunc("POST /v1/admin/apps/{appID}/keys/{keyID}/revoke", s.adminOnly(s.handleRevokeAPIKey))
 	mux.HandleFunc("PUT /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleConfigureWebhook))
 	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleDeleteWebhook))
 	mux.HandleFunc("GET /v1/admin/outbox-events", s.adminOnly(s.handleListOutboxEvents))
@@ -116,6 +121,59 @@ func (s *Server) handleIssueAPIKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, issued)
+}
+func (s *Server) handleListApps(w http.ResponseWriter, r *http.Request) {
+	apps, err := s.svc.ListApps(r.Context())
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"apps": apps})
+}
+
+func (s *Server) handleGetApp(w http.ResponseWriter, r *http.Request) {
+	app, err := s.svc.GetApp(r.Context(), r.PathValue("appID"))
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, app)
+}
+
+type updateAppStatusRequest struct {
+	Status string `json:"status"`
+}
+
+func (s *Server) handleUpdateAppStatus(w http.ResponseWriter, r *http.Request) {
+	var req updateAppStatusRequest
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
+		return
+	}
+	app, err := s.svc.SetAppStatus(r.Context(), r.PathValue("appID"), req.Status)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, app)
+}
+
+func (s *Server) handleListAPIKeys(w http.ResponseWriter, r *http.Request) {
+	keys, err := s.svc.ListAPIKeys(r.Context(), r.PathValue("appID"))
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+func (s *Server) handleRevokeAPIKey(w http.ResponseWriter, r *http.Request) {
+	key, err := s.svc.RevokeAPIKey(r.Context(), r.PathValue("appID"), r.PathValue("keyID"))
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, key)
 }
 
 type configureWebhookRequest struct {
@@ -362,6 +420,10 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		sp = spec{http.StatusNotFound, "outbox_event_not_found", "outbox event not found"}
 	case errors.Is(err, domain.ErrOutboxNotReplayable):
 		sp = spec{http.StatusConflict, "outbox_not_replayable", "only dead outbox events can be replayed"}
+	case errors.Is(err, domain.ErrAppDisabled):
+		sp = spec{http.StatusConflict, "app_disabled", "app is disabled"}
+	case errors.Is(err, domain.ErrKeyNotFound):
+		sp = spec{http.StatusNotFound, "key_not_found", "api key not found"}
 	case errors.Is(err, domain.ErrOrderNotFound):
 		sp = spec{http.StatusNotFound, "order_not_found", "order not found"}
 	case errors.Is(err, domain.ErrOrderNotPending):

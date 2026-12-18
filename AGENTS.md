@@ -14,5 +14,6 @@
   - 仅 2xx 视为成功；不跟随 HTTP 重定向；响应体最多读取有限字节；失败按退避重试，达到次数置 `dead`。
   - Webhook URL 仅允许 `https://`，本地/测试允许回环地址的 `http://`；拒绝 userinfo 与 fragment；改动白名单需补测试。
 - Outbox 管理 API（`/v1/admin/outbox-events`）：仅 Admin Token 可访问；列表按 `id` 倒序，过滤条件限定合法取值，`before_id` 游标、`limit` 1–100；仅 `dead` 事件可重放，重放保留 `event_id`/payload 并重置 `attempts=0`/`last_error`/`delivered_at`，累加 `replay_count` 并记录 `last_replayed_at`；不得允许重放 `delivered`/`pending` 或删除事件行；并发重放靠行锁只允许一个成功，测试需覆盖。
+- 凭据生命周期：API Key 列表响应不得包含 secret 哈希/明文；吊销幂等并保留首次 `revoked_at`；禁用 app 后所有 key 认证 401、不可签发新 key 或配置 Webhook，重新启用后未吊销 key 恢复而已吊销 key 永久无效；轮换采用签发新 key 后吊销旧 key。
 - 提交前检查：`gofmt -l .`（无输出）、`go vet ./...`、`go test ./...`；数据库测试需 `TEST_DATABASE_URL`（未设置时自动跳过，CI 提供 Postgres 18.4）。
 - 提交走 PR；新功能必须带测试；新增渠道以 `internal/provider` 接口实现并补契约/安全测试。

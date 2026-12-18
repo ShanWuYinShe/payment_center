@@ -75,3 +75,89 @@ func (s *Store) GetAPIKey(ctx context.Context, keyID string) (*domain.APIKey, er
 	}
 	return &key, nil
 }
+
+// ListApps 按 app_id 升序返回全部租户。
+func (s *Store) ListApps(ctx context.Context) ([]domain.App, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	rows, err := s.pool.Query(ctx, `SELECT app_id, name, status, created_at FROM apps ORDER BY app_id ASC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	apps := make([]domain.App, 0)
+	for rows.Next() {
+		var app domain.App
+		if err := rows.Scan(&app.ID, &app.Name, &app.Status, &app.CreatedAt); err != nil {
+			return nil, err
+		}
+		apps = append(apps, app)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return apps, nil
+}
+
+// SetAppStatus 设置 app 状态（active/disabled）；不存在返回 ErrAppNotFound。
+func (s *Store) SetAppStatus(ctx context.Context, appID, status string) (*domain.App, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	var app domain.App
+	err := s.pool.QueryRow(ctx, `UPDATE apps SET status=$2 WHERE app_id=$1 RETURNING app_id, name, status, created_at`, appID, status).
+		Scan(&app.ID, &app.Name, &app.Status, &app.CreatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrAppNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &app, nil
+}
+
+// ListAPIKeys 返回 app 的全部 API Key 元数据（按创建时间倒序）；app 不存在返回 ErrAppNotFound。
+func (s *Store) ListAPIKeys(ctx context.Context, appID string) ([]domain.APIKey, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	if _, err := s.GetApp(ctx, appID); err != nil {
+		return nil, err
+	}
+	rows, err := s.pool.Query(ctx, `SELECT key_id, app_id, secret_hash, created_at, revoked_at FROM app_api_keys WHERE app_id=$1 ORDER BY created_at DESC, key_id ASC`, appID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	keys := make([]domain.APIKey, 0)
+	for rows.Next() {
+		var key domain.APIKey
+		if err := rows.Scan(&key.KeyID, &key.AppID, &key.SecretHash, &key.CreatedAt, &key.RevokedAt); err != nil {
+			return nil, err
+		}
+		keys = append(keys, key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return keys, nil
+}
+
+// RevokeAPIKey 吊销 app 内指定 API Key；重复吊销幂等并保留首次 revoked_at。
+// app 不存在返回 ErrAppNotFound，key 不存在或不属于该 app 返回 ErrKeyNotFound。
+func (s *Store) RevokeAPIKey(ctx context.Context, appID, keyID string) (*domain.APIKey, error) {
+	ctx, cancel := s.withTimeout(ctx)
+	defer cancel()
+	if _, err := s.GetApp(ctx, appID); err != nil {
+		return nil, err
+	}
+	var key domain.APIKey
+	err := s.pool.QueryRow(ctx, `UPDATE app_api_keys SET revoked_at = COALESCE(revoked_at, $3) WHERE app_id=$1 AND key_id=$2
+		RETURNING key_id, app_id, secret_hash, created_at, revoked_at`, appID, keyID, s.now()).
+		Scan(&key.KeyID, &key.AppID, &key.SecretHash, &key.CreatedAt, &key.RevokedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, domain.ErrKeyNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &key, nil
+}
