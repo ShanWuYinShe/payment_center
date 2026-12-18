@@ -7,6 +7,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -30,6 +31,8 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux.HandleFunc("POST /v1/admin/apps/{appID}/keys", s.adminOnly(s.handleIssueAPIKey))
 	mux.HandleFunc("PUT /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleConfigureWebhook))
 	mux.HandleFunc("DELETE /v1/admin/apps/{appID}/webhook", s.adminOnly(s.handleDeleteWebhook))
+	mux.HandleFunc("GET /v1/admin/outbox-events", s.adminOnly(s.handleListOutboxEvents))
+	mux.HandleFunc("POST /v1/admin/outbox-events/{eventID}/replay", s.adminOnly(s.handleReplayOutboxEvent))
 	mux.HandleFunc("POST /v1/payment-orders", s.appAuth(s.handleCreateOrder))
 	mux.HandleFunc("GET /v1/payment-orders", s.appAuth(s.handleGetOrderByOutTradeNo))
 	mux.HandleFunc("GET /v1/payment-orders/{id}", s.appAuth(s.handleGetOrder))
@@ -139,6 +142,45 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+func (s *Server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 100 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = v
+	}
+	var beforeID int64
+	if raw := strings.TrimSpace(q.Get("before_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "before_id must be a positive integer")
+			return
+		}
+		beforeID = v
+	}
+	records, nextBeforeID, err := s.svc.ListOutboxEvents(r.Context(), service.OutboxFilter{
+		AppID: q.Get("app_id"), Status: q.Get("status"), EventType: q.Get("event_type"),
+		AggregateID: q.Get("aggregate_id"), BeforeID: beforeID, Limit: limit,
+	})
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"events": records, "next_before_id": nextBeforeID})
+}
+
+func (s *Server) handleReplayOutboxEvent(w http.ResponseWriter, r *http.Request) {
+	record, err := s.svc.ReplayOutboxEvent(r.Context(), r.PathValue("eventID"))
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, record)
 }
 
 type createOrderRequest struct {
@@ -316,6 +358,10 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		sp = spec{http.StatusServiceUnavailable, "webhook_unavailable", "webhook service is unavailable"}
 	case errors.Is(err, domain.ErrWebhookNotFound):
 		sp = spec{http.StatusNotFound, "webhook_not_found", "webhook endpoint not found"}
+	case errors.Is(err, domain.ErrOutboxEventNotFound):
+		sp = spec{http.StatusNotFound, "outbox_event_not_found", "outbox event not found"}
+	case errors.Is(err, domain.ErrOutboxNotReplayable):
+		sp = spec{http.StatusConflict, "outbox_not_replayable", "only dead outbox events can be replayed"}
 	case errors.Is(err, domain.ErrOrderNotFound):
 		sp = spec{http.StatusNotFound, "order_not_found", "order not found"}
 	case errors.Is(err, domain.ErrOrderNotPending):
