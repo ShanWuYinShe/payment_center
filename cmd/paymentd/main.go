@@ -39,6 +39,7 @@ func main() {
 		DefaultTTL: cfg.OrderTTL, MockPayEnabled: cfg.MockPayEnabled,
 		WebhookCipher: webhookCipher, WebhookMaxAttempts: cfg.WebhookMaxAttempts,
 		WebhookDeliveryTimeout: cfg.WebhookDeliveryTimeout,
+		PublicBaseURL:          cfg.PublicBaseURL, WechatAPIBase: cfg.WechatAPIBase,
 	})
 	var workerWG sync.WaitGroup
 	workerWG.Add(1)

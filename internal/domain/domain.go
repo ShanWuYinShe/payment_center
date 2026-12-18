@@ -15,8 +15,9 @@ const (
 	RefundSuccess    = "success"
 	RefundFailed     = "failed"
 
-	ProviderMock = "mock"
-	CurrencyCNY  = "CNY"
+	ProviderMock   = "mock"
+	ProviderWechat = "wechat"
+	CurrencyCNY    = "CNY"
 
 	AppStatusActive   = "active"
 	AppStatusDisabled = "disabled"
@@ -133,4 +134,14 @@ type OutboxEventRecord struct {
 	DeliveredAt    *time.Time      `json:"delivered_at"`
 	ReplayCount    int             `json:"replay_count"`
 	LastReplayedAt *time.Time      `json:"last_replayed_at"`
+}
+
+// AppChannelConfig 是 app 在某个渠道的商户配置记录；config_ciphertext 为加密后的凭据，仅服务端解密使用。
+type AppChannelConfig struct {
+	AppID            string
+	Provider         string
+	ConfigCiphertext string
+	Enabled          bool
+	CreatedAt        time.Time
+	UpdatedAt        time.Time
 }

@@ -21,6 +21,7 @@ func setValidBaseEnv(t *testing.T) {
 	t.Setenv("WEBHOOK_MAX_ATTEMPTS", "")
 	t.Setenv("WEBHOOK_POLL_INTERVAL_SECONDS", "")
 	t.Setenv("WEBHOOK_DELIVERY_TIMEOUT_SECONDS", "")
+	t.Setenv("WECHAT_API_BASE", "")
 }
 
 func TestLoadWebhookDefaultsAndOverrides(t *testing.T) {
@@ -35,15 +36,30 @@ func TestLoadWebhookDefaultsAndOverrides(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" || cfg.PublicBaseURL != "http://127.0.0.1:8080" || cfg.OrderTTL != 15*time.Minute || cfg.OrderMinAmountFen != 1 || cfg.OrderMaxAmountFen != 100000000 || cfg.MockPayEnabled {
 		t.Fatalf("unexpected base defaults: %+v", cfg)
 	}
+	if cfg.WechatAPIBase != "https://api.mch.weixin.qq.com" {
+		t.Fatalf("default WechatAPIBase = %q", cfg.WechatAPIBase)
+	}
 	t.Setenv("WEBHOOK_MAX_ATTEMPTS", "3")
 	t.Setenv("WEBHOOK_POLL_INTERVAL_SECONDS", "2")
 	t.Setenv("WEBHOOK_DELIVERY_TIMEOUT_SECONDS", "4")
+	t.Setenv("WECHAT_API_BASE", "https://sandbox.example.test/")
 	cfg, err = Load()
 	if err != nil {
 		t.Fatalf("Load overrides: %v", err)
 	}
 	if cfg.WebhookMaxAttempts != 3 || cfg.WebhookPollInterval != 2*time.Second || cfg.WebhookDeliveryTimeout != 4*time.Second {
 		t.Fatalf("unexpected webhook overrides: attempts=%d poll=%s timeout=%s", cfg.WebhookMaxAttempts, cfg.WebhookPollInterval, cfg.WebhookDeliveryTimeout)
+	}
+	if cfg.WechatAPIBase != "https://sandbox.example.test" {
+		t.Fatalf("WechatAPIBase override = %q", cfg.WechatAPIBase)
+	}
+}
+
+func TestLoadRejectsInvalidWechatAPIBase(t *testing.T) {
+	setValidBaseEnv(t)
+	t.Setenv("WECHAT_API_BASE", "ftp://invalid.example")
+	if _, err := Load(); err == nil {
+		t.Fatalf("Load should reject WECHAT_API_BASE with unsupported scheme")
 	}
 }
 
