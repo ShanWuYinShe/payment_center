@@ -62,6 +62,16 @@ func verifyAlipayFormForTest(t *testing.T, params url.Values, excludeSignType bo
 	}
 }
 
+func signedAlipayRefundBodyForTest(t *testing.T, key *rsa.PrivateKey, node string) string {
+	t.Helper()
+	hashed := sha256.Sum256([]byte(node))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, hashed[:])
+	if err != nil {
+		t.Fatalf("sign alipay refund response node: %v", err)
+	}
+	return "{\"alipay_trade_refund_response\":" + node + ",\"sign\":\"" + base64.StdEncoding.EncodeToString(sig) + "\"}"
+}
+
 type alipayGatewayMock struct {
 	mu       sync.Mutex
 	captured []url.Values
@@ -102,10 +112,10 @@ func (g *alipayGatewayMock) snapshot() []url.Values {
 
 func TestAlipayWapCreateURLAndRefund(t *testing.T) {
 	merchantKey, merchantPrivPEM, _ := genTestRSAKey(t)
-	_, _, platformPubPEM := genTestRSAKey(t)
+	platformKey, _, platformPubPEM := genTestRSAKey(t)
 	gatewayMock := &alipayGatewayMock{}
-	const refundOK = `{"alipay_trade_refund_response":{"code":"10000","msg":"Success","fund_change":"Y","trade_no":"ALIREF001","out_request_no":"rf_order1"}}`
-	gatewayMock.setResponse(http.StatusOK, refundOK)
+	const refundOKNode = "{\"code\":\"10000\",\"msg\":\"Success\",\"fund_change\":\"Y\",\"trade_no\":\"ALIREF001\",\"out_request_no\":\"rf_order1\"}"
+	gatewayMock.setResponse(http.StatusOK, signedAlipayRefundBodyForTest(t, platformKey, refundOKNode))
 	gateway := httptest.NewServer(gatewayMock)
 	defer gateway.Close()
 	p, err := NewAlipay(AlipayConfig{
@@ -184,13 +194,13 @@ func TestAlipayWapCreateURLAndRefund(t *testing.T) {
 	}
 
 	// 渠道业务失败 code != 10000 → failed（不返回 transport error）
-	gatewayMock.setResponse(http.StatusOK, `{"alipay_trade_refund_response":{"code":"40004","msg":"Business Failed","sub_code":"ACQ.REFUND_AMT_NOT_EQUAL_TOTAL","sub_msg":"退款金额超限"}}`)
+	gatewayMock.setResponse(http.StatusOK, signedAlipayRefundBodyForTest(t, platformKey, "{\"code\":\"40004\",\"msg\":\"Business Failed\",\"sub_code\":\"ACQ.REFUND_AMT_NOT_EQUAL_TOTAL\",\"sub_msg\":\"退款金额超限\"}"))
 	failed, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order2", AmountFen: 500})
 	if err != nil || failed == nil || failed.Status != domain.RefundFailed || !strings.Contains(failed.FailureReason, "40004") || !strings.Contains(failed.FailureReason, "退款金额超限") {
 		t.Fatalf("failed refund result=%+v err=%v", failed, err)
 	}
 	// fund_change=N 表示同请求幂等已退，仍按成功处理
-	gatewayMock.setResponse(http.StatusOK, `{"alipay_trade_refund_response":{"code":"10000","msg":"Success","fund_change":"N","trade_no":"ALITRADE001"}}`)
+	gatewayMock.setResponse(http.StatusOK, signedAlipayRefundBodyForTest(t, platformKey, "{\"code\":\"10000\",\"msg\":\"Success\",\"fund_change\":\"N\",\"trade_no\":\"ALITRADE001\"}"))
 	idem, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200})
 	if err != nil || idem == nil || idem.Status != domain.RefundSuccess || idem.ProviderRefundNo != "ALITRADE001" {
 		t.Fatalf("idempotent refund result=%+v err=%v", idem, err)
@@ -200,6 +210,34 @@ func TestAlipayWapCreateURLAndRefund(t *testing.T) {
 	httpFailed, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200})
 	if err != nil || httpFailed == nil || httpFailed.Status != domain.RefundFailed || !strings.Contains(httpFailed.FailureReason, "HTTP 502") {
 		t.Fatalf("http failed refund result=%+v err=%v", httpFailed, err)
+	}
+
+	// 响应签名基于原始节点字节：保留空白/字段顺序也必须验签通过。
+	spacedNode := "{ \"code\" : \"10000\", \"msg\": \"Success\", \"fund_change\": \"Y\", \"trade_no\": \"ALIREF002\" }"
+	gatewayMock.setResponse(http.StatusOK, signedAlipayRefundBodyForTest(t, platformKey, spacedNode))
+	spaced, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200})
+	if err != nil || spaced == nil || spaced.Status != domain.RefundSuccess || spaced.ProviderRefundNo != "ALIREF002" {
+		t.Fatalf("raw-node signature verification failed for spaced node: result=%+v err=%v", spaced, err)
+	}
+
+	// 缺签名、缺响应节点、签名被篡改（原始节点字节变化）都必须按失败处理，不得返回成功结果。
+	missingSignBody := "{\"alipay_trade_refund_response\":" + refundOKNode + "}"
+	gatewayMock.setResponse(http.StatusOK, missingSignBody)
+	if res, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200}); err == nil || res != nil || !strings.Contains(err.Error(), "missing sign") {
+		t.Fatalf("missing sign response should error, result=%+v err=%v", res, err)
+	}
+	gatewayMock.setResponse(http.StatusOK, "{\"sign\":\"AAAA\"}")
+	if res, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200}); err == nil || res != nil || !strings.Contains(err.Error(), "missing alipay_trade_refund_response") {
+		t.Fatalf("missing response node should error, result=%+v err=%v", res, err)
+	}
+	signedValid := signedAlipayRefundBodyForTest(t, platformKey, refundOKNode)
+	tamperedBody := strings.Replace(signedValid, "ALIREF001", "ALIREF999", 1)
+	if tamperedBody == signedValid {
+		t.Fatal("test setup: tampered response body unchanged")
+	}
+	gatewayMock.setResponse(http.StatusOK, tamperedBody)
+	if res, err := p.Refund(context.Background(), RefundRequest{OrderID: "pay_order1", RefundID: "rf_order1", AmountFen: 200}); err == nil || res != nil || !strings.Contains(err.Error(), "signature invalid") {
+		t.Fatalf("tampered response signature should error, result=%+v err=%v", res, err)
 	}
 }
 

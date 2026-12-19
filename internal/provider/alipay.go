@@ -142,8 +142,9 @@ func (p *Alipay) CreatePayment(_ context.Context, req ChargeRequest) (*ChargeRes
 	return &ChargeResult{PayURL: p.cfg.Gateway + "?" + params.Encode()}, nil
 }
 
-// Refund 调用 alipay.trade.refund。code=10000 视为退款成功（fund_change=N 表示同请求已退过，幂等成功）；
-// 其他 code 返回 failed 与渠道错误摘要；网络/响应解析错误返回 error。
+// Refund 调用 alipay.trade.refund，并使用支付宝公钥验证同步响应签名。
+// code=10000 视为退款成功（fund_change=N 表示同请求已退过，幂等成功）；
+// 其他 code 返回 failed 与渠道错误摘要；缺签/验签失败/网络/响应解析错误返回 error。
 func (p *Alipay) Refund(ctx context.Context, req RefundRequest) (*RefundResult, error) {
 	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
@@ -188,21 +189,42 @@ func (p *Alipay) Refund(ctx context.Context, req RefundRequest) (*RefundResult, 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return &RefundResult{Status: domain.RefundFailed, FailureReason: fmt.Sprintf("alipay refund HTTP %d: %s", resp.StatusCode, truncateErrorText(string(respBody), 200))}, nil
 	}
+	// 支付宝同步响应验签：待验签内容为根 JSON 中 alipay_trade_refund_response 节点的原始字节
+	// （json.RawMessage 保留原始字段顺序/空白/转义，不得经结构体再序列化），sign 为该节点
+	// 字节的 RSA-SHA256(PKCS#1 v1.5) 签名 Base64。缺节点、缺签名或验签失败一律拒绝。
 	var envelope struct {
-		Resp struct {
-			Code         string `json:"code"`
-			Msg          string `json:"msg"`
-			SubCode      string `json:"sub_code"`
-			SubMsg       string `json:"sub_msg"`
-			FundChange   string `json:"fund_change"`
-			TradeNo      string `json:"trade_no"`
-			OutRequestNo string `json:"out_request_no"`
-		} `json:"alipay_trade_refund_response"`
+		Response json.RawMessage `json:"alipay_trade_refund_response"`
+		Sign     string          `json:"sign"`
 	}
 	if err := json.Unmarshal(respBody, &envelope); err != nil {
 		return nil, fmt.Errorf("alipay refund response parse failed: %w", err)
 	}
-	r := envelope.Resp
+	if len(envelope.Response) == 0 {
+		return nil, fmt.Errorf("alipay refund response missing alipay_trade_refund_response")
+	}
+	if strings.TrimSpace(envelope.Sign) == "" {
+		return nil, fmt.Errorf("alipay refund response missing sign")
+	}
+	sigBytes, err := base64.StdEncoding.DecodeString(envelope.Sign)
+	if err != nil {
+		return nil, fmt.Errorf("alipay refund response signature invalid")
+	}
+	hashed := sha256.Sum256(envelope.Response)
+	if err := rsa.VerifyPKCS1v15(p.pub, crypto.SHA256, hashed[:], sigBytes); err != nil {
+		return nil, fmt.Errorf("alipay refund response signature invalid")
+	}
+	var r struct {
+		Code         string `json:"code"`
+		Msg          string `json:"msg"`
+		SubCode      string `json:"sub_code"`
+		SubMsg       string `json:"sub_msg"`
+		FundChange   string `json:"fund_change"`
+		TradeNo      string `json:"trade_no"`
+		OutRequestNo string `json:"out_request_no"`
+	}
+	if err := json.Unmarshal(envelope.Response, &r); err != nil {
+		return nil, fmt.Errorf("alipay refund response parse failed: %w", err)
+	}
 	if r.Code != "10000" {
 		msg := strings.TrimSpace(r.SubMsg)
 		if msg == "" {
