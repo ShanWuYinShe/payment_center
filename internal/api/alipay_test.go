@@ -115,6 +115,16 @@ func (g *alipayAPIGateway) snapshot() []url.Values {
 	return out
 }
 
+func signedAlipayRefundResponseForAPI(t *testing.T, key *rsa.PrivateKey, node string) string {
+	t.Helper()
+	hashed := sha256.Sum256([]byte(node))
+	sig, err := rsa.SignPKCS1v15(rand.Reader, key, crypto.SHA256, hashed[:])
+	if err != nil {
+		t.Fatalf("sign alipay refund response node: %v", err)
+	}
+	return "{\"alipay_trade_refund_response\":" + node + ",\"sign\":\"" + base64.StdEncoding.EncodeToString(sig) + "\"}"
+}
+
 func useAlipayTestEnv(t *testing.T, env *apiEnv, gatewayURL, publicBase string) {
 	t.Helper()
 	cipher, err := service.NewWebhookCipher(strings.Repeat("0123456789abcdef", 4))
@@ -169,7 +179,7 @@ func TestAlipayChannelConfigOrdersRefundsAndCallbacks(t *testing.T) {
 		aliAppID = "ali_app_test_001"
 		appID    = "alipay_app"
 	)
-	gateway := &alipayAPIGateway{status: http.StatusOK, body: `{"alipay_trade_refund_response":{"code":"10000","msg":"Success","fund_change":"Y","trade_no":"ALIREF001","out_request_no":"x"}}`}
+	gateway := &alipayAPIGateway{status: http.StatusOK, body: signedAlipayRefundResponseForAPI(t, platformKey, "{\"code\":\"10000\",\"msg\":\"Success\",\"fund_change\":\"Y\",\"trade_no\":\"ALIREF001\",\"out_request_no\":\"x\"}")}
 	srv := httptest.NewServer(gateway)
 	defer srv.Close()
 	useAlipayTestEnv(t, env, srv.URL, "https://pay.example.test")
@@ -416,7 +426,7 @@ func TestAlipayChannelConfigOrdersRefundsAndCallbacks(t *testing.T) {
 	}
 
 	// 同步退款业务失败：502 provider_error，退款落 failed 且订单 refunded_fen 不变。
-	gateway.setResponse(http.StatusOK, `{"alipay_trade_refund_response":{"code":"40004","msg":"Business Failed","sub_code":"ACQ.REFUND_AMT_NOT_EQUAL_TOTAL","sub_msg":"退款金额超限"}}`)
+	gateway.setResponse(http.StatusOK, signedAlipayRefundResponseForAPI(t, platformKey, "{\"code\":\"40004\",\"msg\":\"Business Failed\",\"sub_code\":\"ACQ.REFUND_AMT_NOT_EQUAL_TOTAL\",\"sub_msg\":\"退款金额超限\"}"))
 	status, body = env.do(t, "POST", "/v1/refunds", auth, map[string]any{"order_id": o2.ID, "app_refund_no": "ali-rf-2", "amount_fen": 500, "reason": "fail test"})
 	expectError(t, status, body, http.StatusBadGateway, "provider_error")
 	var failedRefundID string
@@ -437,6 +447,31 @@ func TestAlipayChannelConfigOrdersRefundsAndCallbacks(t *testing.T) {
 	}
 	if len(gateway.snapshot()) != 2 {
 		t.Fatalf("alipay gateway refund requests=%d, want 2", len(gateway.snapshot()))
+	}
+
+	// 同步退款响应原始节点被篡改（签名不再匹配）：502 provider_error，退款 failed，订单不变。
+	tamperedResponse := strings.Replace(signedAlipayRefundResponseForAPI(t, platformKey, "{\"code\":\"10000\",\"msg\":\"Success\",\"fund_change\":\"Y\",\"trade_no\":\"ALITAMPER001\"}"), "ALITAMPER001", "ALITAMPER999", 1)
+	gateway.setResponse(http.StatusOK, tamperedResponse)
+	status, body = env.do(t, "POST", "/v1/refunds", auth, map[string]any{"order_id": o2.ID, "app_refund_no": "ali-rf-tampered", "amount_fen": 100, "reason": "tampered response"})
+	expectError(t, status, body, http.StatusBadGateway, "provider_error")
+	var tamperedRefundID string
+	if err := env.st.Pool().QueryRow(dbCtx(t), `SELECT id FROM refunds WHERE app_id=$1 AND app_refund_no=$2`, appID, "ali-rf-tampered").Scan(&tamperedRefundID); err != nil {
+		t.Fatalf("query tampered-response refund id: %v", err)
+	}
+	status, body = env.do(t, "GET", "/v1/refunds/"+tamperedRefundID, auth, nil)
+	if status != http.StatusOK {
+		t.Fatalf("get tampered-response refund status=%d body=%s", status, body)
+	}
+	tamperedRefund := decode[refundResp](t, body)
+	if tamperedRefund.Status != "failed" || !strings.Contains(tamperedRefund.FailureReason, "signature") {
+		t.Fatalf("tampered response refund should fail with signature reason: %+v", tamperedRefund)
+	}
+	status, body = env.do(t, "GET", "/v1/payment-orders/"+o2.ID, auth, nil)
+	if got := decode[orderResp](t, body); got.RefundedFen != 0 {
+		t.Fatalf("tampered response refund changed order2 refunded_fen: %+v", got)
+	}
+	if len(gateway.snapshot()) != 3 {
+		t.Fatalf("alipay gateway refund requests=%d, want 3", len(gateway.snapshot()))
 	}
 
 	// 异步退款通知分支：同一 notify 端点，out_biz_no=退款 ID，refund_fee 校验后幂等结算。
