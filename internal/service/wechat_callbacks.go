@@ -3,12 +3,14 @@ package service
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ShanWuYinShe/payment_center/internal/domain"
+	"github.com/ShanWuYinShe/payment_center/internal/provider"
 )
 
-// HandleWechatPaymentNotify 验签/解密微信支付回调，校验商户、订单归属与金额后幂等确认支付。
-// 返回 nil 才应应答渠道成功；任何校验/状态错误返回非 nil，由渠道按失败重试。
+// HandleWechatPaymentNotify 验签/解密微信支付回调；验签/商户校验通过后记录审计，再校验订单归属与金额并幂等确认支付。
+// 验签或渠道配置失败不落审计；签名有效但业务拒绝会记录 outcome=rejected。返回 nil 才应答应渠道成功。
 func (s *Service) HandleWechatPaymentNotify(ctx context.Context, appID string, headers map[string]string, body []byte) error {
 	p, err := s.wechatProviderForApp(ctx, appID)
 	if err != nil {
@@ -18,6 +20,12 @@ func (s *Service) HandleWechatPaymentNotify(ctx context.Context, appID string, h
 	if err != nil {
 		return err
 	}
+	innerErr := s.handleWechatPaymentNotify(ctx, appID, n)
+	return s.recordCallbackAudit(ctx, appID, domain.ProviderWechat, domain.CallbackKindPayment,
+		n.OutTradeNo, n.TransactionID, body, wechatAuditHeaders(headers), innerErr)
+}
+
+func (s *Service) handleWechatPaymentNotify(ctx context.Context, appID string, n *provider.WechatPaymentNotification) error {
 	if n.TradeState != "SUCCESS" {
 		return fmt.Errorf("%w: wechat trade_state=%s", domain.ErrNotifyValidation, n.TradeState)
 	}
@@ -44,7 +52,7 @@ func (s *Service) HandleWechatPaymentNotify(ctx context.Context, appID string, h
 	return nil
 }
 
-// HandleWechatRefundNotify 验签/解密微信退款回调，校验商户、订单/退款归属与金额后幂等结算或标记失败。
+// HandleWechatRefundNotify 验签/解密微信退款回调；验签/商户校验通过后记录审计，再校验订单/退款归属与金额。
 func (s *Service) HandleWechatRefundNotify(ctx context.Context, appID string, headers map[string]string, body []byte) error {
 	p, err := s.wechatProviderForApp(ctx, appID)
 	if err != nil {
@@ -54,6 +62,12 @@ func (s *Service) HandleWechatRefundNotify(ctx context.Context, appID string, he
 	if err != nil {
 		return err
 	}
+	innerErr := s.handleWechatRefundNotify(ctx, appID, n)
+	return s.recordCallbackAudit(ctx, appID, domain.ProviderWechat, domain.CallbackKindRefund,
+		n.OutTradeNo, n.RefundID, body, wechatAuditHeaders(headers), innerErr)
+}
+
+func (s *Service) handleWechatRefundNotify(ctx context.Context, appID string, n *provider.WechatRefundNotification) error {
 	if n.OutRefundNo == "" {
 		return fmt.Errorf("%w: wechat refund notification missing out_refund_no", domain.ErrNotifyValidation)
 	}
@@ -91,4 +105,17 @@ func (s *Service) HandleWechatRefundNotify(ctx context.Context, appID string, he
 		// PROCESSING 等中间状态：应答成功等待后续通知，不改本地状态。
 		return nil
 	}
+}
+
+func wechatAuditHeaders(headers map[string]string) map[string]string {
+	out := make(map[string]string, 4)
+	for _, name := range []string{"Wechatpay-Timestamp", "Wechatpay-Nonce", "Wechatpay-Signature", "Wechatpay-Serial"} {
+		if v := strings.TrimSpace(headers[name]); v != "" {
+			out[name] = v
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }

@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -45,6 +46,8 @@ func New(cfg *config.Config, svc *service.Service) http.Handler {
 	mux.HandleFunc("POST /v1/callbacks/alipay/{appID}/notify", s.alipayCallbackHandler())
 	mux.HandleFunc("GET /v1/admin/outbox-events", s.adminOnly(s.handleListOutboxEvents))
 	mux.HandleFunc("POST /v1/admin/outbox-events/{eventID}/replay", s.adminOnly(s.handleReplayOutboxEvent))
+	mux.HandleFunc("GET /v1/admin/callback-notifications", s.adminOnly(s.handleListCallbackNotifications))
+	mux.HandleFunc("GET /v1/admin/callback-notifications/{id}", s.adminOnly(s.handleGetCallbackNotification))
 	mux.HandleFunc("POST /v1/payment-orders", s.appAuth(s.handleCreateOrder))
 	mux.HandleFunc("GET /v1/payment-orders", s.appAuth(s.handleGetOrderByOutTradeNo))
 	mux.HandleFunc("GET /v1/payment-orders/{id}", s.appAuth(s.handleGetOrder))
@@ -294,14 +297,23 @@ func (s *Server) alipayCallbackHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		appID := r.PathValue("appID")
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
-		if err := r.ParseForm(); err != nil {
+		rawBody, err := io.ReadAll(r.Body)
+		if err != nil {
+			log.Printf("[alipay callback] app=%s rejected: body read failed", appID)
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte("failure"))
+			return
+		}
+		form, err := url.ParseQuery(string(rawBody))
+		if err != nil {
 			log.Printf("[alipay callback] app=%s rejected: form parse failed", appID)
 			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 			w.WriteHeader(http.StatusBadRequest)
 			_, _ = w.Write([]byte("failure"))
 			return
 		}
-		err := s.svc.HandleAlipayNotify(r.Context(), appID, r.PostForm)
+		err = s.svc.HandleAlipayNotify(r.Context(), appID, form, rawBody)
 		if err != nil {
 			log.Printf("[alipay callback] app=%s rejected: %v", appID, err)
 			status := http.StatusBadRequest
@@ -356,6 +368,51 @@ func (s *Server) handleListOutboxEvents(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"events": records, "next_before_id": nextBeforeID})
+}
+
+func (s *Server) handleListCallbackNotifications(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 0
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 100 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "limit must be an integer between 1 and 100")
+			return
+		}
+		limit = v
+	}
+	var beforeID int64
+	if raw := strings.TrimSpace(q.Get("before_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v < 1 {
+			writeError(w, http.StatusBadRequest, "invalid_request", "before_id must be a positive integer")
+			return
+		}
+		beforeID = v
+	}
+	records, nextBeforeID, err := s.svc.ListCallbackNotifications(r.Context(), service.CallbackAuditFilter{
+		AppID: q.Get("app_id"), Provider: q.Get("provider"), Kind: q.Get("kind"), Outcome: q.Get("outcome"),
+		OrderID: q.Get("order_id"), BeforeID: beforeID, Limit: limit,
+	})
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"notifications": records, "next_before_id": nextBeforeID})
+}
+
+func (s *Server) handleGetCallbackNotification(w http.ResponseWriter, r *http.Request) {
+	id, err := strconv.ParseInt(strings.TrimSpace(r.PathValue("id")), 10, 64)
+	if err != nil || id < 1 {
+		writeError(w, http.StatusBadRequest, "invalid_request", "id must be a positive integer")
+		return
+	}
+	record, err := s.svc.GetCallbackNotification(r.Context(), id)
+	if err != nil {
+		s.writeServiceError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, record)
 }
 
 func (s *Server) handleReplayOutboxEvent(w http.ResponseWriter, r *http.Request) {
@@ -544,6 +601,8 @@ func (s *Server) writeServiceError(w http.ResponseWriter, r *http.Request, err e
 		sp = spec{http.StatusNotFound, "webhook_not_found", "webhook endpoint not found"}
 	case errors.Is(err, domain.ErrOutboxEventNotFound):
 		sp = spec{http.StatusNotFound, "outbox_event_not_found", "outbox event not found"}
+	case errors.Is(err, domain.ErrCallbackNotificationNotFound):
+		sp = spec{http.StatusNotFound, "callback_notification_not_found", "callback notification not found"}
 	case errors.Is(err, domain.ErrOutboxNotReplayable):
 		sp = spec{http.StatusConflict, "outbox_not_replayable", "only dead outbox events can be replayed"}
 	case errors.Is(err, domain.ErrAppDisabled):
