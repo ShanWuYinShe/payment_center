@@ -35,4 +35,6 @@ var (
 	ErrNotifyValidation    = errors.New("notification validation failed")
 	ErrMerchantMismatch    = errors.New("merchant mismatch")
 	ErrAmountMismatch      = errors.New("amount mismatch")
+
+	ErrCallbackNotificationNotFound = errors.New("callback notification not found")
 )

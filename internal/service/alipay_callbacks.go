@@ -10,10 +10,10 @@ import (
 	"github.com/ShanWuYinShe/payment_center/internal/provider"
 )
 
-// HandleAlipayNotify 验签支付宝异步通知，校验 app_id、订单归属/渠道与金额后幂等确认支付。
-// 同一通知端点也承载退款异步通知：表单含 refund_fee 或 out_biz_no 时走退款结算分支。
+// HandleAlipayNotify 验签支付宝异步通知；验签/商户校验通过后记录审计（accepted/rejected），再按字段选择退款或支付分支。
+// 同一通知端点承载退款通知：表单含 refund_fee 或 out_biz_no 时走退款结算分支，否则按支付通知处理。
 // 返回 nil 才应答应渠道 success；任何校验/状态错误返回非 nil，由渠道重试。
-func (s *Service) HandleAlipayNotify(ctx context.Context, appID string, form url.Values) error {
+func (s *Service) HandleAlipayNotify(ctx context.Context, appID string, form url.Values, rawBody []byte) error {
 	p, err := s.alipayProviderForApp(ctx, appID)
 	if err != nil {
 		return err
@@ -22,9 +22,19 @@ func (s *Service) HandleAlipayNotify(ctx context.Context, appID string, form url
 	if err != nil {
 		return err
 	}
+	kind := domain.CallbackKindPayment
+	var innerErr error
 	if form.Get("refund_fee") != "" || form.Get("out_biz_no") != "" {
-		return s.handleAlipayRefundNotify(ctx, appID, form, n)
+		kind = domain.CallbackKindRefund
+		innerErr = s.handleAlipayRefundNotify(ctx, appID, form, n)
+	} else {
+		innerErr = s.handleAlipayPaymentNotify(ctx, appID, n)
 	}
+	return s.recordCallbackAudit(ctx, appID, domain.ProviderAlipay, kind,
+		n.OutTradeNo, n.TradeNo, rawBody, nil, innerErr)
+}
+
+func (s *Service) handleAlipayPaymentNotify(ctx context.Context, appID string, n *provider.AlipayNotification) error {
 	if n.TradeStatus != "TRADE_SUCCESS" && n.TradeStatus != "TRADE_FINISHED" {
 		return fmt.Errorf("%w: alipay trade_status=%s", domain.ErrNotifyValidation, n.TradeStatus)
 	}

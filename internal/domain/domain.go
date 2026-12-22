@@ -22,6 +22,12 @@ const (
 
 	AppStatusActive   = "active"
 	AppStatusDisabled = "disabled"
+
+	CallbackKindPayment = "payment"
+	CallbackKindRefund  = "refund"
+
+	CallbackOutcomeAccepted = "accepted"
+	CallbackOutcomeRejected = "rejected"
 )
 
 // App 是一个接入 payment_center 的业务项目（租户）。
@@ -135,6 +141,23 @@ type OutboxEventRecord struct {
 	DeliveredAt    *time.Time      `json:"delivered_at"`
 	ReplayCount    int             `json:"replay_count"`
 	LastReplayedAt *time.Time      `json:"last_replayed_at"`
+}
+
+// CallbackNotification 是一条渠道回调通知审计记录。只有签名验证通过且商户标识匹配渠道配置的通知才会落库；
+// 列表查询不返回 RawBody/Headers（omitempty 省略），详情查询返回完整原文与请求头。每次通知投递一条记录。
+type CallbackNotification struct {
+	ID              int64           `json:"id"`
+	AppID           string          `json:"app_id"`
+	Provider        string          `json:"provider"`
+	Kind            string          `json:"kind"`
+	Outcome         string          `json:"outcome"`
+	ErrorCode       string          `json:"error_code,omitempty"`
+	ErrorMessage    string          `json:"error_message,omitempty"`
+	OrderID         string          `json:"order_id,omitempty"`
+	ProviderTradeNo string          `json:"provider_trade_no,omitempty"`
+	RawBody         string          `json:"raw_body,omitempty"`
+	Headers         json.RawMessage `json:"headers,omitempty"`
+	CreatedAt       time.Time       `json:"created_at"`
 }
 
 // AppChannelConfig 是 app 在某个渠道的商户配置记录；config_ciphertext 为加密后的凭据，仅服务端解密使用。
