@@ -26,5 +26,5 @@
   - 支付宝异步通知为公开端点 `POST /v1/callbacks/alipay/{appID}/notify`（form-urlencoded，最多 1MiB）：用支付宝公钥 RSA2 验签（排除 `sign`/`sign_type`、空值，key ASCII 升序），校验 `app_id`；含 `refund_fee` 或 `out_biz_no` 时走退款分支（`out_biz_no` 缺省回退 `out_request_no`=退款 ID，`refund_fee` 精确转分核对，`trade_no` 非空并幂等 `CompleteRefund`，`trade_no`/已结算需一致）；支付分支校验 `trade_status=TRADE_SUCCESS|TRADE_FINISHED`、`trade_no` 非空、订单归属/渠道、`total_amount` 用 `ParseYuanToFen` 精确核对后幂等 `MarkOrderPaid`（已支付 `trade_no` 需一致）。成功 HTTP 200 纯文本 `success`；校验/状态失败 400 `failure`，缺渠道 503 `failure`；失败不得改状态，日志不记原始表单/签名/密钥。
   - 回调审计：验签通过且商户标识匹配渠道配置后，微信/支付宝通知的 accepted 与 rejected（含业务错误码）都必须落库 `callback_notifications`；保存原始请求体（微信另存验签头），仅 Admin Token 可查询，列表不返回原文/仅详情返回；验签/配置失败不落库；审计写入失败不得确认成功（返回错误让渠道重试幂等补写）；每次投递一条，无自动清理，生产需配置保留策略。
   - 已知待补：时间窗校验、微信平台证书自动轮换、真实商户沙箱/实盘联调、退款查询/重试补偿与渠道对账。
-- 提交前检查：`gofmt -l .`（无输出）、`go vet ./...`、`go test ./...`；数据库测试需 `TEST_DATABASE_URL`（未设置时自动跳过，CI 提供 Postgres 18.4）。
+- 提交前检查（秒级）：`gofmt -l .`（无输出）、`go vet ./...`、`git diff --check`；全量 `go test -race -v ./...` 与 Docker 构建由 CI 执行（`.github/workflows/ci.yml`，含 Postgres 18.4），本地仅在复现失败时按需运行；数据库测试需 `TEST_DATABASE_URL`（未设置时自动跳过）。
 - 提交走 PR；新功能必须带测试；新增渠道以 `internal/provider` 接口实现并补契约/安全测试。
